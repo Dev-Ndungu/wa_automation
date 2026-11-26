@@ -188,6 +188,19 @@ export class AccountService {
     return { ...campaign, editGroups: await this.editGroupsFor(rows.map((row) => row.accountId)) };
   }
 
+  /** Dry-run of the split for the campaign form: who gets how many, what is uncovered. */
+  public async previewCampaign(ownerId: string, groupJids: string[]) {
+    const jids = [...new Set(groupJids)];
+    const participants = await this.eligibleParticipantIds(ownerId);
+    const memberships = await this.membershipsFor(participants, jids);
+    const { assigned, uncovered } = assignTargets(jids, participants, memberships);
+    const names = await this.accountNames();
+    return {
+      participants: participants.map((id) => ({ id, name: names.get(id) ?? id, groups: assigned.get(id)?.length ?? 0 })),
+      uncovered,
+    };
+  }
+
   /** Create the campaign on the owner and one shard per eligible member account. */
   public async createCampaign(ownerId: string, input: CampaignInput) {
     const owner = await this.get(ownerId);

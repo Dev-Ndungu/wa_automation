@@ -1,6 +1,9 @@
 import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
 import type { AccountService } from '../accounts/service.js';
 import { accountIdFrom } from './accounts.js';
+
+const previewBody = z.object({ groupJids: z.array(z.string().trim().min(1).max(200)).max(5000) });
 
 function idFrom(request: { params: unknown }): string {
   const id = (request.params as { id?: unknown }).id;
@@ -15,6 +18,16 @@ export function campaignRoutes(accounts: AccountService) {
     app.get('/api/campaigns', async () => accounts.listCampaigns());
     app.get('/api/campaigns/:id', async (request) => accounts.getCampaign(idFrom(request)));
     app.post('/api/campaigns/source-messages/manual', async (request) => (await accounts.get(accountIdFrom(request))).campaigns.captureManualSource(request.body as never));
+    app.post('/api/campaigns/preview', async (request, reply) => {
+      const parsed = previewBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ message: 'groupJids must be a list of group JIDs.' });
+      try {
+        const account = await accounts.get(accountIdFrom(request));
+        return await accounts.previewCampaign(account.id, parsed.data.groupJids);
+      } catch (error) {
+        return reply.code(400).send({ message: error instanceof Error ? error.message : 'Could not preview the campaign.' });
+      }
+    });
     app.post('/api/campaigns', async (request, reply) => {
       try {
         const account = await accounts.get(accountIdFrom(request));

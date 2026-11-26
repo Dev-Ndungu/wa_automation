@@ -301,6 +301,28 @@ test('a disconnected status shard auto-starts when its account connects', async 
   await accounts.campaignAction(ownerShard.id, 'stop');
 });
 
+test('previewCampaign reports participant group counts and uncovered gaps', async () => {
+  const accounts = new AccountService(loggerStub);
+  const thirdId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({
+    id: thirdId, name: `Preview third ${thirdId}`, phone: null,
+    onboardingState: 'RAMP', createdAt: timestamp, updatedAt: timestamp,
+  });
+  await addGroup('main', 'preview-a@g.us');
+  await addGroup('main', 'preview-b@g.us');
+  await addGroup(SECOND_ACCOUNT_ID, 'preview-b@g.us');
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  await markConnected(accounts, thirdId);
+
+  const preview = await accounts.previewCampaign('main', ['preview-a@g.us', 'preview-b@g.us', 'preview-ghost@g.us']);
+  assert.deepEqual(
+    preview.participants.map((participant) => [participant.id, participant.groups]).sort(),
+    [['main', 1], [SECOND_ACCOUNT_ID, 1], [thirdId, 0]].sort(),
+  );
+  assert.deepEqual(preview.uncovered, ['preview-ghost@g.us']);
+});
+
 test('creating an account starts onboarding at FRESH and references main', async () => {
   const originalStart = OnboardingService.prototype.start;
   let starts = 0;
