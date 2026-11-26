@@ -198,13 +198,21 @@ type JoinPolicy = {
 };
 ```
 
-- `FRESH`: 3 days, 5/day, existing burst/pacing (2–4 h, 1/5 h), 1 quiet block.
-- `RAMP`: 7 days, 10/day, pacing 1–3 h, 1–2 quiet blocks of 1–2 h.
-- `CATCH_UP`: daily target drawn uniformly from **20–50** at the start of each
-  EAT day; pacing 15–90 min with occasional 2–3 h pauses; 1–2 quiet blocks of
-  1–3 h; joins distributed across 06:00–23:00.
-- `STEADY` new: 20/day, pacing 1–3 h, 1–2 quiet blocks; trial.
-- `STEADY` main: 5/day, existing 2–4 h pacing and 1/5 h burst; unchanged.
+| Stage | Daily cap (target and ceiling) | Burst | Scheduling | Quiet blocks |
+|---|---|---|---|---|
+| FRESH, 3 days | 5 | 1 per 4 h | planned next-join times, 90–240 min gaps | 1 block, 60–120 min |
+| RAMP, 7 days | 10 | 1 per 60 min | target-driven, 45–120 min gaps | 1–2 blocks, 60–120 min |
+| CATCH_UP | randomized 20–50 | 1 per 10 min | target-driven: draw the day’s cap, place that many joins across the active window with jitter | 1–2 blocks, 60–180 min |
+| STEADY new | 20 | 1 per 20 min | target-driven, 25–75 min gaps | 1–2 blocks, 60–120 min |
+| STEADY main | 5 | 1 per 5 h | existing 2–4 h draws | unchanged |
+
+The cap is a target and a ceiling: the scheduler draws the day’s cap, subtracts
+the quiet blocks, and places that many join times across 06:00–23:00 with
+random jitter; a join happens only at its scheduled time, not by redrawing a
+delay every 60-second tick. Errors, expired links, the window or quiet blocks
+can leave a day below the cap; the next day draws again. The FRESH cap is 5 but
+the 1-per-4 h burst makes the usual count 3–4; that is intentional for the most
+fragile stage.
 - A “clean day” = the account stayed CONNECTED, no 403/refused session, and the
   manager did not stop reconnects. A FRESH→RAMP transition needs 3 clean days;
   RAMP→CATCH_UP needs 7. The timers are evaluated by a sweep on connect and at
@@ -483,3 +491,51 @@ Migrations are idempotent `ALTER TABLE`/`CREATE TABLE IF NOT EXISTS` additions i
 - Whether a RAMP account may receive campaign work or only CATCH_UP+ (the
   design proposes RAMP+, the operator can tighten).
 - The trial’s go/no-go observation window for the 20/day steady cap.
+
+## 13. Builder-check resolutions (normative where they override earlier text)
+
+The design review found seven gaps. None required an operator decision; these
+are the calls:
+
+1. **Stage caps/pacing:** replaced by the §8.1 table. The daily number is a
+   target and ceiling; the scheduler places that many joins in the active
+   window with jitter, rather than redrawing a gap every tick.
+2. **Uncovered targets:** `campaign_targets.status` gains `UNCOVERED`. At
+   creation an unassigned group is stored as `UNCOVERED` on the owner shard;
+   the worker ignores it; the campaign does not complete while any `UNCOVERED`
+   row exists; `rebalanceDistribution` promotes it to a member shard. An
+   all-uncovered campaign is created but waits; the card says “waiting for
+   account coverage”. The operator can stop/delete it.
+3. **Per-shard lifecycle:** the rebalance creates a destination shard by
+   cloning the owner shard’s plan fields (name, source, schedule,
+   deliveryMode, targetAllGroups, distributionId, sourceAccountId) with status
+   `RUNNING`, for a CONNECTED, campaign-enabled member account only. It never
+   copies SENT/SENDING rows. A status shard that could not start while
+   disconnected auto-starts when its account connects and the distribution is
+   RUNNING. The rebalance never inserts a target into a PAUSED/COMPLETED/
+   STOPPED shard; Resume/Run must make it RUNNING first.
+4. **Fresh admin links:** new `group_invite_links` cache (`group_jid`,
+   `invite_url`, `fetched_at`, `fetched_by_account_id`). The reference/main
+   runtime fetches lazily only for a missing reference group with no cached
+   link, at most 50 fetches/day and at most one per 2 s; a cached link is
+   refreshed after 24 h or after a join fails as expired. If the main is
+   offline the pool falls back to cached/discovered links and reports gaps. No
+   577-link sweep per tick or per account.
+5. **autoAddJoinedGroups / reconcile:** for a distributed campaign they run
+   only on the owner shard / at the distribution level against the owner’s
+   non-excluded groups. Non-owner shards never add their own account’s extra
+   groups; the coordinator assigns a new owner group to a member shard. An
+   onboarding join can never silently expand a campaign.
+6. **targetAllGroups for distributed status campaigns:** the reconciliation is
+   distribution-level, using the owner’s live group set; new owner groups are
+   added/assigned; non-owner shards do not reconcile their own accounts. The
+   owner must be connected for the live refresh; otherwise the last cached set
+   is used.
+7. **Joining-only override:** `whatsapp_accounts.campaign_enabled` boolean
+   default true. False keeps onboarding/joining running but excludes the
+   account from new assignments and moves its pending targets to enabled member
+   accounts during rebalance.
+8. **Migration:** `onboarding_state` is `STEADY` for `main` and `FRESH` for
+   every other existing account; the account-creation route sets `FRESH` for
+   new accounts. `join_queue.source` defaults to `MANUAL`; the old
+   `auto_added` cleanup is removed so onboarding rows survive restarts.
