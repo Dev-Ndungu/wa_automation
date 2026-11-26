@@ -252,6 +252,50 @@ test('distributed shards share the owner source and combine into one card', asyn
   assert.deepEqual(combined.accounts.map((account) => account.name), ['Main', 'Second']);
 });
 
+test('a campaign with an uncovered group never sends to it or completes', async () => {
+  sentCalls.length = 0;
+  await insertGroup('covered-uncovered@g.us', 'Covered for uncovered test');
+  await insertGroup('nobody-there@g.us', 'Nobody there');
+
+  const captured = await service.captureManualSource({ text: 'Uncovered caption', label: 'Uncovered' });
+  const plan = await service.plan({
+    name: 'Uncovered campaign',
+    sourceMessageId: undefined,
+    sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['covered-uncovered@g.us'],
+    schedule: { type: 'ONCE' },
+  });
+  const campaign = await service.createFromPlan(plan, ['covered-uncovered@g.us'], {
+    uncoveredJids: ['nobody-there@g.us'],
+  });
+
+  const targets = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, campaign.id));
+  assert.deepEqual(
+    targets.map((target) => [target.groupJid, target.status]).sort(),
+    [['covered-uncovered@g.us', 'QUEUED'], ['nobody-there@g.us', 'UNCOVERED']],
+  );
+  assert.equal(targets.find((target) => target.groupJid === 'nobody-there@g.us')?.groupName, 'Nobody there');
+
+  await service.runNow(campaign.id);
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const [covered] = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+      .where(and(eq(campaignTargets.campaignId, campaign.id), eq(campaignTargets.groupJid, 'covered-uncovered@g.us')));
+    if (covered?.status === 'SENT') break;
+    if (Date.now() >= deadline) assert.fail('the covered target was not sent');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  // Give the worker a pass or two to show it does not complete the campaign.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const [row] = await db.select({ status: campaigns.status }).from(campaigns).where(eq(campaigns.id, campaign.id));
+  assert.equal(row.status, 'RUNNING', 'a one-shot campaign waits while an uncovered group exists');
+  assert.deepEqual(sentCalls.map((call) => call.jid), ['covered-uncovered@g.us']);
+
+  await service.stop(campaign.id);
+  const [afterStop] = await db.select({ status: campaigns.status }).from(campaigns).where(eq(campaigns.id, campaign.id));
+  assert.equal(afterStop.status, 'STOPPED');
+});
+
 test('campaign list stays lightweight while the detail keeps the editable source', async () => {
   const captured = await service.captureManualSource({
     text: 'List caption',

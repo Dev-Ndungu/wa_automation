@@ -90,6 +90,7 @@ export type CampaignPlan = {
 export type CampaignShardOptions = {
   distributionId?: string | null;
   sourceAccountId?: string | null;
+  uncoveredJids?: string[];
 };
 
 export type CapturedSource = { id: string; kind: 'text' | 'image' | 'video'; preview: string };
@@ -491,7 +492,9 @@ export class CampaignService {
 
   /** Insert one campaign row (a shard, when distributed) for a target subset. */
   public async createFromPlan(plan: CampaignPlan, groupJids: string[], options: CampaignShardOptions = {}) {
-    const { selectedGroups, byJid } = await this.selectTargets(groupJids);
+    const { selectedGroups, byJid } = groupJids.length > 0
+      ? await this.selectTargets(groupJids)
+      : { selectedGroups: [], byJid: new Map<string, { name: string }>() };
     const sourceAccountId = options.sourceAccountId ?? this.accountId;
     const distributionId = options.distributionId ?? null;
     const id = randomUUID();
@@ -513,6 +516,21 @@ export class CampaignService {
     for (const [position, jid] of groupJids.entries()) {
       const group = byJid.get(jid)!;
       await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
+    }
+    // Groups nobody in the split is a member of wait in UNCOVERED until an
+    // account joins them and a rebalance promotes them.
+    const uncoveredJids = options.uncoveredJids ?? [];
+    if (uncoveredJids.length > 0) {
+      const known = await db.select({ jid: groups.whatsappGroupJid, name: groups.name }).from(groups)
+        .where(inArray(groups.whatsappGroupJid, uncoveredJids));
+      const nameByJid = new Map(known.map((row) => [row.jid, row.name]));
+      for (const [offset, jid] of uncoveredJids.entries()) {
+        await db.insert(campaignTargets).values({
+          id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameByJid.get(jid) ?? jid,
+          position: groupJids.length + offset, status: 'UNCOVERED', scheduledAt: null, sentAt: null,
+          errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
+        });
+      }
     }
     return { ...(await this.get(id)), warnings: cooldownWarnings(selectedGroups) };
   }
@@ -672,7 +690,7 @@ export class CampaignService {
     this.clearAutoResumeTimer(id);
     if (campaign.status === 'STOPPED' || campaign.status === 'COMPLETED') {
       await db.update(campaignTargets).set({ status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 })
-        .where(eq(campaignTargets.campaignId, id));
+        .where(and(eq(campaignTargets.campaignId, id), ne(campaignTargets.status, 'UNCOVERED')));
     }
     if (campaign.status === 'DRAFT' || campaign.status === 'QUEUED' || campaign.status === 'PAUSED' || campaign.status === 'STOPPED' || campaign.status === 'COMPLETED') {
       await db.update(campaigns).set({ status: 'RUNNING', startedAt: campaign.startedAt ?? now(), completedAt: null, nextRunAt: null, pauseReason: null, autoResumeAt: null })
@@ -1001,8 +1019,16 @@ export class CampaignService {
           const lastRunAt = now();
           const nextRunAt = nextScheduledRunAt(schedule, new Date(lastRunAt));
           await db.update(campaignTargets).set({ status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, errorMessage: null, attemptCount: 0 })
-            .where(and(eq(campaignTargets.campaignId, id), ne(campaignTargets.status, 'CANCELLED')));
+            .where(and(eq(campaignTargets.campaignId, id), ne(campaignTargets.status, 'CANCELLED'), ne(campaignTargets.status, 'UNCOVERED')));
           await db.update(campaigns).set({ nextRunAt, lastRunAt, completedAt: null }).where(and(eq(campaigns.id, id), eq(campaigns.status, 'RUNNING')));
+          continue;
+        }
+        // A one-shot campaign with uncovered groups stays running: those
+        // targets are only sent once a member account joins and rebalances.
+        const [uncovered] = await db.select({ id: campaignTargets.id }).from(campaignTargets)
+          .where(and(eq(campaignTargets.campaignId, id), eq(campaignTargets.status, 'UNCOVERED'))).limit(1);
+        if (uncovered) {
+          await this.waitForWorkerWakeup(id, 60_000);
           continue;
         }
         await db.update(campaigns).set({ status: 'COMPLETED', completedAt: now() }).where(and(eq(campaigns.id, id), eq(campaigns.status, 'RUNNING')));

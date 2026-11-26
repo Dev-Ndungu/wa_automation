@@ -26,30 +26,36 @@ export type CampaignAccountSummary = {
   waiting: number;
 };
 
+export type TargetAssignment = { assigned: Map<string, string[]>; uncovered: string[] };
+
 /**
  * Split target groups across the accounts that are members of each group,
  * always choosing the participant with the fewest groups so far. The first
  * participant (the account that created the campaign) wins ties. Groups no
- * participant is known to be in still go to the first participant so the
- * normal validation error is shown instead of silently dropping them.
+ * participant is known to be in are returned as `uncovered`; they are never
+ * assigned to a non-member.
  */
 export function assignTargets(
   targetJids: string[],
   participantIds: string[],
   memberships: Map<string, Set<string>>,
-): Map<string, string[]> {
+): TargetAssignment {
   const assigned = new Map(participantIds.map((id) => [id, [] as string[]]));
+  const uncovered: string[] = [];
   const counts = new Map(participantIds.map((id) => [id, 0]));
   const order = new Map(participantIds.map((id, index) => [id, index]));
   for (const jid of targetJids) {
     const eligible = participantIds.filter((id) => memberships.get(id)?.has(jid));
-    const candidates = eligible.length ? eligible : [participantIds[0]];
-    candidates.sort((left, right) => (counts.get(left)! - counts.get(right)!) || (order.get(left)! - order.get(right)!));
-    const chosen = candidates[0];
+    if (eligible.length === 0) {
+      uncovered.push(jid);
+      continue;
+    }
+    eligible.sort((left, right) => (counts.get(left)! - counts.get(right)!) || (order.get(left)! - order.get(right)!));
+    const chosen = eligible[0];
     assigned.get(chosen)!.push(jid);
     counts.set(chosen, counts.get(chosen)! + 1);
   }
-  return assigned;
+  return { assigned, uncovered };
 }
 
 export function aggregateStatus(statuses: string[]): string {

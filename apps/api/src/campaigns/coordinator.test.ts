@@ -7,9 +7,10 @@ test('assignTargets balances groups across accounts that are members', () => {
     ['owner', new Set(['a@g.us', 'b@g.us', 'c@g.us', 'd@g.us'])],
     ['second', new Set(['a@g.us', 'b@g.us', 'c@g.us', 'd@g.us'])],
   ]);
-  const assignment = assignTargets(['a@g.us', 'b@g.us', 'c@g.us', 'd@g.us'], ['owner', 'second'], memberships);
-  assert.deepEqual(assignment.get('owner'), ['a@g.us', 'c@g.us']);
-  assert.deepEqual(assignment.get('second'), ['b@g.us', 'd@g.us']);
+  const { assigned, uncovered } = assignTargets(['a@g.us', 'b@g.us', 'c@g.us', 'd@g.us'], ['owner', 'second'], memberships);
+  assert.deepEqual(assigned.get('owner'), ['a@g.us', 'c@g.us']);
+  assert.deepEqual(assigned.get('second'), ['b@g.us', 'd@g.us']);
+  assert.deepEqual(uncovered, []);
 });
 
 test('assignTargets puts a group only on the account that is a member', () => {
@@ -17,16 +18,18 @@ test('assignTargets puts a group only on the account that is a member', () => {
     ['owner', new Set(['shared@g.us'])],
     ['second', new Set(['shared@g.us', 'second-only@g.us'])],
   ]);
-  const assignment = assignTargets(['shared@g.us', 'second-only@g.us'], ['owner', 'second'], memberships);
-  assert.deepEqual(assignment.get('owner'), ['shared@g.us']);
-  assert.deepEqual(assignment.get('second'), ['second-only@g.us']);
+  const { assigned, uncovered } = assignTargets(['shared@g.us', 'second-only@g.us'], ['owner', 'second'], memberships);
+  assert.deepEqual(assigned.get('owner'), ['shared@g.us']);
+  assert.deepEqual(assigned.get('second'), ['second-only@g.us']);
+  assert.deepEqual(uncovered, []);
 });
 
-test('assignTargets falls back to the first participant when nobody is known to be a member', () => {
+test('assignTargets reports groups nobody is a member of as uncovered', () => {
   const memberships = new Map([['owner', new Set<string>()], ['second', new Set<string>()]]);
-  const assignment = assignTargets(['unknown@g.us'], ['owner', 'second'], memberships);
-  assert.deepEqual(assignment.get('owner'), ['unknown@g.us']);
-  assert.deepEqual(assignment.get('second'), []);
+  const { assigned, uncovered } = assignTargets(['unknown@g.us'], ['owner', 'second'], memberships);
+  assert.deepEqual(assigned.get('owner'), []);
+  assert.deepEqual(assigned.get('second'), []);
+  assert.deepEqual(uncovered, ['unknown@g.us']);
 });
 
 test('combineCampaignShards sums progress and reports each account', () => {

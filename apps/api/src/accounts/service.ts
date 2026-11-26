@@ -145,13 +145,16 @@ export class AccountService {
     const participants = statusDelivery ? [ownerId] : await this.eligibleParticipantIds(ownerId);
     const memberships = await this.membershipsFor(participants, plan.groupJids);
     const distributionId = !statusDelivery && participants.length > 1 ? randomUUID() : null;
-    const assignment = assignTargets(plan.groupJids, participants, memberships);
+    const { assigned, uncovered } = assignTargets(plan.groupJids, participants, memberships);
     let firstShardId: string | null = null;
     let ownerShardId: string | null = null;
     for (const accountId of participants) {
-      const targetJids = assignment.get(accountId) ?? [];
-      if (targetJids.length === 0) continue;
-      const shard = await (await this.get(accountId)).campaigns.createFromPlan(plan, targetJids, { distributionId, sourceAccountId: ownerId });
+      const targetJids = assigned.get(accountId) ?? [];
+      // Uncovered groups live on the owner shard so the combined card reports
+      // them; they are never sent until a member account covers them.
+      const uncoveredJids = accountId === ownerId ? uncovered : [];
+      if (targetJids.length === 0 && uncoveredJids.length === 0) continue;
+      const shard = await (await this.get(accountId)).campaigns.createFromPlan(plan, targetJids, { distributionId, sourceAccountId: ownerId, uncoveredJids });
       if (accountId === ownerId) ownerShardId = shard.id;
       firstShardId ??= shard.id;
     }
@@ -173,11 +176,11 @@ export class AccountService {
       throw new Error('Status campaigns cannot be distributed.');
     }
     const memberships = await this.membershipsFor(participants, plan.groupJids);
-    const assignment = assignTargets(plan.groupJids, participants, memberships);
+    const { assigned } = assignTargets(plan.groupJids, participants, memberships);
     let firstShardId: string | null = null;
     let sourceShardId: string | null = null;
     for (const row of rows) {
-      const targetJids = assignment.get(row.accountId) ?? [];
+      const targetJids = assigned.get(row.accountId) ?? [];
       const service = (await this.get(row.accountId)).campaigns;
       if (targetJids.length > 0) {
         await service.updateFromPlan(row.id, plan, targetJids, sourceAccountId);
