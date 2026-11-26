@@ -4,31 +4,22 @@ import { randomUUID } from 'node:crypto';
 import { db } from '../db/client.js';
 import { joinQueue } from '../db/schema.js';
 import { deduplicateInviteLinks, extractInviteLinks } from '../scanner/extract.js';
-import {
-  burstJoinDenied,
-  dailyJoinDenied,
-  JOIN_BURST,
-  joinsInWindow,
-  joinsToday,
-  lastJoinAt,
-  millisecondsUntilDailyBudgetResets,
-  millisecondsUntilJoinWindowOpens,
-  requiredJoinDelaySeconds,
-} from '../safety/limits.js';
+import { joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilDailyBudgetResets, millisecondsUntilJoinWindowOpens } from '../safety/limits.js';
+import { policyFor, type JoinPolicy } from '../onboarding/policy.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 
 const now = () => new Date().toISOString();
 const TICK_MS = 60_000;
 
 export type JoinQueueEnqueueInput = { text?: unknown; links?: unknown };
+export type QuietBlock = { startMinute: number; endMinute: number };
 
 /**
  * A persistent, account-scoped queue of group invite links. The background
- * processor joins exactly one group at a time, gated by the same
- * anti-restriction policy as manual joins (safety/limits.ts): a random 2-4
- * hour gap between joins, a one-per-five-hour burst window, a five-per-day
- * ceiling, and daytime-only operation. Every item is durable, so a restart
- * never loses the queued links.
+ * processor joins exactly one group at a time, gated by the account's
+ * `JoinPolicy` (safety/limits.ts for the manual default; onboarding/policy.ts
+ * for fresh accounts), including the daytime window, random gaps and quiet
+ * blocks. Every item is durable, so a restart never loses queued links.
  */
 export class JoinQueueService {
   private timer: NodeJS.Timeout | null = null;
@@ -56,7 +47,7 @@ export class JoinQueueService {
     }
   }
 
-  /** Parse pasted text and/or an explicit URL list into queued join rows. */
+  /** Parse pasted text and/or an explicit URL list into queued MANUAL rows. */
   public async enqueue(input: JoinQueueEnqueueInput): Promise<{ added: number; skipped: number; queued: number }> {
     const textParts: string[] = [];
     if (typeof input.text === 'string' && input.text.trim()) textParts.push(input.text);
@@ -81,6 +72,7 @@ export class JoinQueueService {
         inviteUrl: link.inviteUrl,
         inviteCode: link.inviteCode,
         status: 'QUEUED',
+        source: 'MANUAL',
         groupJid: null,
         errorMessage: null,
         position,
@@ -101,7 +93,40 @@ export class JoinQueueService {
     return { added, skipped, queued: Number(queuedRow?.count ?? 0) };
   }
 
-  public async list() {
+  /** Queue ONBOARDING links from the shared pool (deduped per account). */
+  public async enqueueOnboarding(links: Array<{ inviteUrl: string; inviteCode: string }>): Promise<number> {
+    if (links.length === 0) return 0;
+    const [positionRow] = await db.select({ max: sql<number | null>`MAX(${joinQueue.position})` })
+      .from(joinQueue)
+      .where(eq(joinQueue.accountId, this.accountId));
+    let position = Number(positionRow?.max ?? -1) + 1;
+    const createdAt = now();
+    let added = 0;
+    for (const link of links) {
+      const inserted = await db.insert(joinQueue).values({
+        id: randomUUID(),
+        accountId: this.accountId,
+        inviteUrl: link.inviteUrl,
+        inviteCode: link.inviteCode,
+        status: 'QUEUED',
+        source: 'ONBOARDING',
+        groupJid: null,
+        errorMessage: null,
+        position,
+        createdAt,
+        joinedAt: null,
+        failedAt: null,
+      }).onConflictDoNothing({ target: [joinQueue.accountId, joinQueue.inviteUrl] }).returning({ id: joinQueue.id });
+      if (inserted.length) {
+        added += 1;
+        position += 1;
+      }
+    }
+    this.logger.info({ accountId: this.accountId, added }, 'Onboarding: links queued');
+    return added;
+  }
+
+  public async list(policy: JoinPolicy = policyFor('STEADY', true)) {
     const items = await db.select().from(joinQueue)
       .where(eq(joinQueue.accountId, this.accountId))
       .orderBy(asc(joinQueue.position), asc(joinQueue.createdAt));
@@ -109,8 +134,8 @@ export class JoinQueueService {
     return {
       connected: status.state === 'CONNECTED',
       windowOpen: millisecondsUntilJoinWindowOpens() === 0,
-      dailyLimitReached: dailyJoinDenied(await joinsToday(this.accountId)),
-      estimatedNextJoinAt: await this.estimateNextJoinAt(),
+      dailyLimitReached: (await joinsToday(this.accountId)) >= policy.dailyCap,
+      estimatedNextJoinAt: await this.estimateNextJoinAt(policy),
       items,
     };
   }
@@ -131,29 +156,36 @@ export class JoinQueueService {
     return pending.length;
   }
 
-  /** Join one due group, or do nothing when the account, window, limits, or pacing gate it. */
-  public async processNextDue(): Promise<void> {
+  /** Join one due group, or do nothing when the account, window, quiet blocks, limits or pacing gate it. */
+  public async processNextDue(
+    policy: JoinPolicy = policyFor('STEADY', true),
+    quietBlocks: QuietBlock[] = [],
+  ): Promise<void> {
     if (this.processing) return;
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
     if (millisecondsUntilJoinWindowOpens() > 0) return;
-    if (dailyJoinDenied(await joinsToday(this.accountId))) return;
+    if (insideQuietBlocks(quietBlocks)) return;
+    if (await joinsToday(this.accountId) >= policy.dailyCap) return;
 
     const next = await this.nextQueued();
     if (!next) return;
-    if (burstJoinDenied(await joinsInWindow(this.accountId, JOIN_BURST.windowMinutes * 60_000))) return;
-    if (requiredJoinDelaySeconds(await lastJoinAt(this.accountId)) > 0) return;
+    if (await joinsInWindow(this.accountId, policy.burst.windowMinutes * 60_000) >= policy.burst.limit) return;
+    const last = await lastJoinAt(this.accountId);
+    if (last) {
+      const target = policy.gapSeconds.min + Math.random() * (policy.gapSeconds.max - policy.gapSeconds.min);
+      const elapsed = (Date.now() - Date.parse(last)) / 1_000;
+      if (target - elapsed > 0) return;
+    }
 
     this.processing = true;
     try {
-      const groupJid = await this.whatsapp.joinGroup(next.inviteCode);
+      const groupJid = await this.whatsapp.joinGroup(next.inviteCode, policy);
       await db.update(joinQueue).set({ status: 'JOINED', groupJid, joinedAt: now(), errorMessage: null, failedAt: null })
         .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId)));
       this.logger.info({ accountId: this.accountId, inviteCode: next.inviteCode, groupJid }, 'Bulk join queue: group joined');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not join this group.';
       if (this.isRetryableJoinError(message)) {
-        // Keep the item queued; the next tick retries once pacing, the window,
-        // or the daily budget permit it again.
         this.logger.warn({ accountId: this.accountId, inviteCode: next.inviteCode, err: error }, 'Bulk join queue: join deferred');
       } else {
         await db.update(joinQueue).set({ status: 'FAILED', errorMessage: message, failedAt: now() })
@@ -173,21 +205,41 @@ export class JoinQueueService {
     return row ?? null;
   }
 
-  private async estimateNextJoinAt(): Promise<string | null> {
+  private async estimateNextJoinAt(policy: JoinPolicy = policyFor('STEADY', true)): Promise<string | null> {
     if (!(await this.nextQueued())) return null;
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return null;
     const candidates: number[] = [];
-    if (dailyJoinDenied(await joinsToday(this.accountId))) {
+    if (await joinsToday(this.accountId) >= policy.dailyCap) {
       candidates.push(Date.now() + millisecondsUntilDailyBudgetResets());
     }
     const windowMs = millisecondsUntilJoinWindowOpens();
     if (windowMs > 0) candidates.push(Date.now() + windowMs);
     const last = await lastJoinAt(this.accountId);
-    if (last) candidates.push(Date.now() + requiredJoinDelaySeconds(last) * 1_000);
+    if (last) {
+      const target = policy.gapSeconds.min + Math.random() * (policy.gapSeconds.max - policy.gapSeconds.min);
+      const elapsed = (Date.now() - Date.parse(last)) / 1_000;
+      const remaining = Math.max(0, target - elapsed);
+      if (remaining > 0) candidates.push(Date.now() + remaining * 1_000);
+    }
     return new Date(Math.max(Date.now(), ...candidates)).toISOString();
   }
 
   private isRetryableJoinError(message: string): boolean {
     return /not connected|limit reached|try again/i.test(message);
   }
+}
+
+/** Minutes since midnight in the Africa/Nairobi send window. */
+function eatMinutes(at = new Date()): number {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Nairobi', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(at);
+  const value = (type: string) => Number(parts.find((part) => part.type === type)?.value ?? 0);
+  return value('hour') * 60 + value('minute');
+}
+
+export function insideQuietBlocks(blocks: QuietBlock[], at = new Date()): boolean {
+  if (blocks.length === 0) return false;
+  const minutes = eatMinutes(at);
+  return blocks.some((block) => minutes >= block.startMinute && minutes < block.endMinute);
 }

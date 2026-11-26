@@ -10,14 +10,16 @@ process.env.DATABASE_PATH = `/tmp/wa-joins-test-${process.pid}.db`;
 const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
 const { JoinQueueService } = await import('./service.js');
+const { recordJoin } = await import('../safety/limits.js');
 
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import test, { after, before, mock } from 'node:test';
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import { joinQueue } from '../db/schema.js';
+import { actionLog, joinQueue } from '../db/schema.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
+import type { JoinPolicy } from '../onboarding/policy.js';
 
 const noop = () => {};
 const loggerStub = { info: noop, error: noop, warn: noop, debug: noop, fatal: noop, trace: noop, silent: noop, child: noop } as unknown as FastifyBaseLogger;
@@ -120,4 +122,45 @@ test('cancel and clear only affect queued rows', async () => {
   assert.equal(cancelled.status, 'CANCELLED');
   const removed = await service.clear();
   assert.equal(removed, 1);
+});
+
+test('enqueueOnboarding queues ONBOARDING rows without duplicating', async () => {
+  await clearTables();
+  const service = new JoinQueueService(whatsappStub('CONNECTED'), loggerStub);
+  const added = await service.enqueueOnboarding([
+    { inviteUrl: 'https://chat.whatsapp.com/ONB1', inviteCode: 'ONB1' },
+    { inviteUrl: 'https://chat.whatsapp.com/ONB2', inviteCode: 'ONB2' },
+  ]);
+  assert.equal(added, 2);
+  const rows = await db.select().from(joinQueue);
+  assert.ok(rows.every((row) => row.source === 'ONBOARDING'));
+  assert.equal(await service.enqueueOnboarding([{ inviteUrl: 'https://chat.whatsapp.com/ONB1', inviteCode: 'ONB1' }]), 0);
+});
+
+test('processNextDue uses the supplied policy daily cap', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.delete(actionLog);
+    const joinedCodes: string[] = [];
+    const stub = whatsappStub('CONNECTED', joinedCodes);
+    stub.joinGroup = async (code: string) => {
+      joinedCodes.push(code);
+      await recordJoin('main', code);
+      return `${code}@g.us`;
+    };
+    const service = new JoinQueueService(stub, loggerStub);
+    await service.enqueueOnboarding([
+      { inviteUrl: 'https://chat.whatsapp.com/POL1', inviteCode: 'POL1' },
+      { inviteUrl: 'https://chat.whatsapp.com/POL2', inviteCode: 'POL2' },
+    ]);
+    const policy: JoinPolicy = {
+      dailyCap: 1,
+      burst: { limit: 10, windowMinutes: 60 },
+      gapSeconds: { min: 0, max: 0 },
+      quietBlocks: { count: [0, 0], minutes: [0, 0] },
+    };
+    await service.processNextDue(policy);
+    await service.processNextDue(policy);
+    assert.equal(joinedCodes.length, 1);
+  });
 });

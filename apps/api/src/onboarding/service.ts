@@ -1,0 +1,210 @@
+import { and, eq } from 'drizzle-orm';
+import type { FastifyBaseLogger } from 'fastify';
+import { randomUUID } from 'node:crypto';
+import { db } from '../db/client.js';
+import { groups, onboardingDaily, whatsappAccounts } from '../db/schema.js';
+import { joinsToday } from '../safety/limits.js';
+import { insideQuietBlocks, type JoinQueueService, type QuietBlock } from '../joins/service.js';
+import { availableLinksFor, refreshAdminLinks } from './link-pool.js';
+import { drawDailyTarget, drawQuietBlocks, nextStage, policyFor, type OnboardingStage } from './policy.js';
+import type { WhatsAppManager, WhatsAppStatus } from '../whatsapp/manager.js';
+
+export type OnboardingReference = { accountId: string; fetchLink: (groupJid: string) => Promise<string> };
+export type OnboardingOptions = { reference?: OnboardingReference; now?: () => Date; rng?: () => number };
+
+export type OnboardingSnapshot = {
+  stage: OnboardingStage;
+  pausedReason: string | null;
+  campaignEnabled: boolean;
+  groups: number;
+  referenceGroups: number;
+  covered: number;
+  uncovered: string[];
+  joinsToday: number;
+  dailyTarget: number;
+  quietBlocks: QuietBlock[];
+  nextJoinAt: string | null;
+};
+
+/**
+ * Per-account onboarding: the daily join target/quiet blocks, pool seeding,
+ * stage transitions (FRESH→RAMP→CATCH_UP→STEADY), parity with the reference
+ * account, and the health pause. The sweep runs on the account runtime's
+ * unref'd timer; the join queue itself still enforces the policy.
+ */
+export class OnboardingService {
+  private timer: NodeJS.Timeout | null = null;
+  private readonly reference?: OnboardingReference;
+  private readonly now: () => Date;
+  private readonly rng: () => number;
+
+  public constructor(
+    private readonly accountId: string,
+    private readonly whatsapp: WhatsAppManager,
+    private readonly joins: JoinQueueService,
+    private readonly logger: FastifyBaseLogger,
+    options: OnboardingOptions = {},
+  ) {
+    this.reference = options.reference;
+    this.now = options.now ?? (() => new Date());
+    this.rng = options.rng ?? Math.random;
+  }
+
+  public start(): void {
+    this.stop();
+    this.timer = setInterval(() => {
+      void this.sweep().catch((error: unknown) => {
+        this.logger.warn({ err: error, accountId: this.accountId }, 'Onboarding sweep failed');
+      });
+    }, 60_000);
+    this.timer.unref?.();
+    void this.sweep().catch((error: unknown) => {
+      this.logger.warn({ err: error, accountId: this.accountId }, 'Initial onboarding sweep failed');
+    });
+  }
+
+  public stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  public async sweep(): Promise<void> {
+    const account = await this.account();
+    if (!account) return;
+    const status = this.whatsapp.getStatus();
+    if (!account.onboardingPausedReason && this.isRefused(status)) {
+      await this.pause('The account was refused or logged out; onboarding is paused until it is relinked and healthy.');
+      return;
+    }
+    if (account.onboardingPausedReason || status.state !== 'CONNECTED') return;
+
+    const stage = await this.advanceStage(account);
+    const daily = await this.dailyState(stage);
+    if (this.reference) {
+      try {
+        await refreshAdminLinks(this.reference.accountId, this.reference.fetchLink, this.now());
+      } catch (error) {
+        this.logger.warn({ err: error, accountId: this.accountId }, 'Onboarding: admin link refresh failed');
+      }
+    }
+
+    const coverage = await this.coverage();
+    if (stage === 'CATCH_UP') {
+      const pool = await this.pool();
+      if (coverage.missing.length === 0 || pool.length === 0) {
+        await this.setState('STEADY');
+        return;
+      }
+    }
+
+    const policy = policyFor(stage, this.accountId === 'main');
+    if (await joinsToday(this.accountId) >= daily.target) return;
+    if (insideQuietBlocks(daily.quietBlocks, this.now())) return;
+    const pool = await this.pool();
+    if (pool.length === 0) return;
+    await this.joins.enqueueOnboarding(pool.slice(0, 10));
+    await this.joins.processNextDue(policy, daily.quietBlocks);
+  }
+
+  public async pause(reason: string): Promise<void> {
+    await db.update(whatsappAccounts).set({ onboardingPausedReason: reason, updatedAt: this.now().toISOString() })
+      .where(eq(whatsappAccounts.id, this.accountId));
+  }
+
+  public async resume(): Promise<void> {
+    await db.update(whatsappAccounts).set({ onboardingPausedReason: null, updatedAt: this.now().toISOString() })
+      .where(eq(whatsappAccounts.id, this.accountId));
+  }
+
+  public async snapshot(): Promise<OnboardingSnapshot> {
+    const account = await this.account();
+    if (!account) throw new Error('Account not found.');
+    const stage = account.onboardingState as OnboardingStage;
+    const daily = await this.dailyState(stage);
+    const coverage = await this.coverage();
+    const queue = await this.joins.list(policyFor(stage, this.accountId === 'main'));
+    return {
+      stage,
+      pausedReason: account.onboardingPausedReason,
+      campaignEnabled: account.campaignEnabled,
+      groups: coverage.accountGroups,
+      referenceGroups: coverage.referenceGroups,
+      covered: coverage.covered,
+      uncovered: coverage.missing,
+      joinsToday: await joinsToday(this.accountId),
+      dailyTarget: daily.target,
+      quietBlocks: daily.quietBlocks,
+      nextJoinAt: queue.estimatedNextJoinAt,
+    };
+  }
+
+  private async account() {
+    const [account] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, this.accountId)).limit(1);
+    return account;
+  }
+
+  private async advanceStage(account: typeof whatsappAccounts.$inferSelect): Promise<OnboardingStage> {
+    const current = account.onboardingState as OnboardingStage;
+    const since = Date.parse(account.onboardingStageChangedAt ?? account.onboardingStartedAt ?? account.createdAt);
+    const cleanDays = Number.isFinite(since) ? Math.floor((this.now().getTime() - since) / 86_400_000) : 0;
+    const next = nextStage(current, cleanDays);
+    if (next !== current) {
+      const changedAt = this.now().toISOString();
+      await db.update(whatsappAccounts).set({ onboardingState: next, onboardingStageChangedAt: changedAt, updatedAt: changedAt })
+        .where(eq(whatsappAccounts.id, this.accountId));
+      return next;
+    }
+    return current;
+  }
+
+  private async setState(state: OnboardingStage): Promise<void> {
+    const changedAt = this.now().toISOString();
+    await db.update(whatsappAccounts).set({ onboardingState: state, onboardingStageChangedAt: changedAt, updatedAt: changedAt })
+      .where(eq(whatsappAccounts.id, this.accountId));
+  }
+
+  private async dailyState(stage: OnboardingStage): Promise<{ target: number; quietBlocks: QuietBlock[] }> {
+    const day = this.eatDay();
+    const [existing] = await db.select().from(onboardingDaily)
+      .where(and(eq(onboardingDaily.accountId, this.accountId), eq(onboardingDaily.day, day))).limit(1);
+    if (existing) return { target: existing.dailyTarget, quietBlocks: JSON.parse(existing.quietBlocks) as QuietBlock[] };
+    const policy = policyFor(stage, this.accountId === 'main');
+    const target = drawDailyTarget(policy, this.rng);
+    const quietBlocks = drawQuietBlocks(policy, this.rng);
+    await db.insert(onboardingDaily).values({
+      id: randomUUID(), accountId: this.accountId, day, dailyTarget: target,
+      quietBlocks: JSON.stringify(quietBlocks), joinedCount: 0, createdAt: this.now().toISOString(),
+    });
+    return { target, quietBlocks };
+  }
+
+  private async coverage(): Promise<{ referenceGroups: number; accountGroups: number; covered: number; missing: string[] }> {
+    const referenceAccountId = this.reference?.accountId ?? 'main';
+    const reference = await db.select({ jid: groups.whatsappGroupJid }).from(groups)
+      .where(and(eq(groups.accountId, referenceAccountId), eq(groups.isExcluded, false)));
+    const own = await db.select({ jid: groups.whatsappGroupJid }).from(groups)
+      .where(eq(groups.accountId, this.accountId));
+    const ownSet = new Set(own.map((row) => row.jid));
+    const missing = reference.map((row) => row.jid).filter((jid) => !ownSet.has(jid));
+    return { referenceGroups: reference.length, accountGroups: own.length, covered: reference.length - missing.length, missing };
+  }
+
+  private async pool() {
+    return this.reference ? availableLinksFor(this.accountId, this.reference.accountId) : [];
+  }
+
+  private isRefused(status: WhatsAppStatus): boolean {
+    return status.state === 'LOGGED_OUT'
+      || (status.state === 'DISCONNECTED' && /403|forbidden|refused/i.test(status.error ?? ''));
+  }
+
+  private eatDay(): string {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(this.now());
+    const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '00';
+    return `${value('year')}-${value('month')}-${value('day')}`;
+  }
+}
