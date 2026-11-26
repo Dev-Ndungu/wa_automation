@@ -9,6 +9,7 @@ const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
 const { AccountService } = await import('./service.js');
 const { JoinQueueService } = await import('../joins/service.js');
+const { OnboardingService } = await import('../onboarding/service.js');
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -126,4 +127,37 @@ test('a status campaign stays on the owner account and has no distribution', asy
   const rows = await db.select().from(campaigns).where(eq(campaigns.name, 'Owner status'));
   assert.equal(rows.length, 1);
   assert.equal(rows[0].accountId, 'main');
+});
+
+test('creating an account starts onboarding at FRESH and references main', async () => {
+  const originalStart = OnboardingService.prototype.start;
+  let starts = 0;
+  OnboardingService.prototype.start = function (this: InstanceType<typeof OnboardingService>) {
+    starts += 1;
+    return originalStart.call(this);
+  };
+  try {
+    const accounts = new AccountService(loggerStub);
+    const created = await accounts.create('Third account') as {
+      id: string;
+      onboarding: { stage: string } | null;
+    };
+    assert.equal(starts, 1);
+    const [row] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, created.id));
+    assert.equal(row.onboardingState, 'FRESH');
+    assert.equal(row.referenceAccountId, 'main');
+    assert.equal(created.onboarding?.stage, 'FRESH');
+
+    const runtime = await accounts.get(created.id);
+    await runtime.onboarding!.pause('test pause');
+    const [paused] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, created.id));
+    assert.match(paused.onboardingPausedReason ?? '', /test pause/);
+    await runtime.onboarding!.resume();
+
+    await accounts.updateCampaignEnabled(created.id, false);
+    const [disabled] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, created.id));
+    assert.equal(disabled.campaignEnabled, false);
+  } finally {
+    OnboardingService.prototype.start = originalStart;
+  }
 });

@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { db } from '../db/client.js';
 import { campaigns as campaignTable, groups, sourceMessages, whatsappAccounts } from '../db/schema.js';
 import { JoinQueueService } from '../joins/service.js';
+import { OnboardingService } from '../onboarding/service.js';
 import { ScannerService } from '../scanner/service.js';
 import { WhatsAppManager } from '../whatsapp/manager.js';
 
@@ -21,6 +22,7 @@ export type AccountRuntime = {
   whatsapp: WhatsAppManager;
   campaigns: CampaignService;
   joins: JoinQueueService;
+  onboarding: OnboardingService | null;
 };
 
 export class AccountService {
@@ -46,7 +48,14 @@ export class AccountService {
 
   public async list() {
     const accounts = await db.select().from(whatsappAccounts).orderBy(whatsappAccounts.createdAt);
-    return accounts.map((account) => ({ ...account, status: this.createRuntime(account.id).whatsapp.getStatus() }));
+    return Promise.all(accounts.map(async (account) => {
+      const runtime = this.createRuntime(account.id);
+      return {
+        ...account,
+        status: runtime.whatsapp.getStatus(),
+        onboarding: runtime.onboarding ? await runtime.onboarding.snapshot() : null,
+      };
+    }));
   }
 
   public async create(nameInput: unknown) {
@@ -58,9 +67,24 @@ export class AccountService {
     if (existing) throw new Error('An account with this name already exists.');
     const id = randomUUID();
     const createdAt = now();
-    await db.insert(whatsappAccounts).values({ id, name, phone: null, createdAt, updatedAt: createdAt });
+    await db.insert(whatsappAccounts).values({
+      id, name, phone: null,
+      onboardingState: 'FRESH', onboardingStartedAt: createdAt, onboardingStageChangedAt: createdAt,
+      referenceAccountId: MAIN_ACCOUNT_ID, createdAt, updatedAt: createdAt,
+    });
     const runtime = this.createRuntime(id);
-    return { id, name, phone: null, createdAt, updatedAt: createdAt, status: runtime.whatsapp.getStatus() };
+    return {
+      id, name, phone: null, createdAt, updatedAt: createdAt, status: runtime.whatsapp.getStatus(),
+      onboarding: runtime.onboarding ? await runtime.onboarding.snapshot() : null,
+    };
+  }
+
+  /** Enable/disable campaign assignments without stopping onboarding/joining. */
+  public async updateCampaignEnabled(accountId: string, enabled: unknown): Promise<{ campaignEnabled: boolean }> {
+    if (typeof enabled !== 'boolean') throw new Error('campaignEnabled must be true or false.');
+    await this.get(accountId);
+    await db.update(whatsappAccounts).set({ campaignEnabled: enabled, updatedAt: now() }).where(eq(whatsappAccounts.id, accountId));
+    return { campaignEnabled: enabled };
   }
 
   public async get(accountId: string | undefined): Promise<AccountRuntime> {
@@ -269,11 +293,19 @@ export class AccountService {
     const whatsapp = new WhatsAppManager(this.logger, scanner, authDir, accountId);
     const campaigns = new CampaignService(whatsapp, this.logger, accountId);
     const joins = new JoinQueueService(whatsapp, this.logger, accountId);
-    const runtime = { id: accountId, scanner, whatsapp, campaigns, joins };
+    // The main account keeps the manual join queue timer. A fresh account's
+    // queue is driven by its onboarding sweep, which enforces the stage policy
+    // and quiet blocks.
+    const onboarding = accountId === MAIN_ACCOUNT_ID ? null : new OnboardingService(accountId, whatsapp, joins, this.logger, {
+      reference: {
+        accountId: MAIN_ACCOUNT_ID,
+        fetchLink: (groupJid) => this.createRuntime(MAIN_ACCOUNT_ID).whatsapp.getGroupInviteLink(groupJid),
+      },
+    });
+    const runtime = { id: accountId, scanner, whatsapp, campaigns, joins, onboarding };
     this.runtimes.set(accountId, runtime);
-    // Queue processing runs in the background for the life of the process;
-    // its timer is unref'd so it never holds the process open.
-    joins.start();
+    if (onboarding) onboarding.start();
+    else joins.start();
     return runtime;
   }
 }
