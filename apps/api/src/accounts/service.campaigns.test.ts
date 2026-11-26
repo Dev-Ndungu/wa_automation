@@ -15,13 +15,20 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { campaignTargets, campaigns, groups, whatsappAccounts } from '../db/schema.js';
 
 const noop = () => {};
 const loggerStub = { info: noop, error: noop, warn: noop, debug: noop, fatal: noop, trace: noop, silent: noop, child: noop } as unknown as FastifyBaseLogger;
 const SECOND_ACCOUNT_ID = 'second-account';
+
+async function markConnected(accounts: InstanceType<typeof AccountService>, accountId: string): Promise<void> {
+  const runtime = await accounts.get(accountId);
+  (runtime.whatsapp as unknown as { getStatus: () => unknown }).getStatus = () => ({
+    state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null,
+  });
+}
 
 async function addGroup(accountId: string, jid: string): Promise<void> {
   const timestamp = new Date().toISOString();
@@ -135,6 +142,163 @@ test('a status campaign splits across accounts that are members', async () => {
   assert.deepEqual(secondTargets.map((target) => target.groupJid), ['split-two@g.us']);
 
   await accounts.campaignAction(created.id, 'delete');
+});
+
+test('rebalance moves pending targets to a newly connected member and promotes uncovered groups', async () => {
+  const accounts = new AccountService(loggerStub);
+  const thirdId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({
+    id: thirdId, name: `Third rebalance ${thirdId}`, phone: null,
+    onboardingState: 'RAMP', createdAt: timestamp, updatedAt: timestamp,
+  });
+  for (const jid of ['rebalance-one@g.us', 'rebalance-two@g.us', 'rebalance-pending@g.us']) await addGroup('main', jid);
+  await addGroup('main', 'rebalance-sent@g.us');
+  await addGroup(thirdId, 'rebalance-pending@g.us');
+  await addGroup(thirdId, 'rebalance-ghost@g.us');
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Rebalance', label: 'Rebalance' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Rebalance load', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['rebalance-one@g.us', 'rebalance-two@g.us', 'rebalance-pending@g.us', 'rebalance-sent@g.us', 'rebalance-ghost@g.us'],
+    schedule: { type: 'ONCE' },
+  }) as { id: string; distributionId: string | null };
+  assert.ok(created.distributionId);
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, created.id));
+  await db.update(campaignTargets).set({ status: 'SENT', sentAt: timestamp })
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'rebalance-sent@g.us')));
+  // Cooldown the destination groups so the new shard's worker parks instead of
+  // trying to send on the offline test socket.
+  await db.update(groups).set({ lastCampaignSentAt: timestamp })
+    .where(and(eq(groups.accountId, thirdId), eq(groups.isExcluded, false)));
+
+  await markConnected(accounts, thirdId);
+  const result = await accounts.rebalanceDistribution(created.distributionId);
+  assert.equal(result.moved, 1);
+  assert.equal(result.uncoveredPromoted, 1);
+
+  const shards = await db.select().from(campaigns).where(eq(campaigns.distributionId, created.distributionId));
+  const thirdShard = shards.find((shard) => shard.accountId === thirdId);
+  assert.ok(thirdShard, 'a shard is cloned for the new member account');
+  assert.equal(thirdShard.status, 'RUNNING');
+  const thirdJids = (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, thirdShard.id))).map((row) => row.jid).sort();
+  assert.deepEqual(thirdJids, ['rebalance-ghost@g.us', 'rebalance-pending@g.us']);
+  const sent = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'rebalance-sent@g.us')));
+  assert.equal(sent[0]?.status, 'SENT', 'sent rows never move');
+
+  await accounts.campaignAction(created.id, 'stop');
+});
+
+test('rebalance never targets a paused shard and leaves sent or sending rows alone', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  for (const jid of ['paused-target@g.us', 'sent-target@g.us', 'sending-target@g.us']) {
+    await addGroup('main', jid);
+    await addGroup(SECOND_ACCOUNT_ID, jid);
+  }
+  await markConnected(accounts, 'main');
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Paused destination', label: 'Paused destination' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Paused destination', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['paused-target@g.us', 'sent-target@g.us', 'sending-target@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, ['paused-target@g.us', 'sent-target@g.us', 'sending-target@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, [], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, mainShard.id));
+  await db.update(campaigns).set({ status: 'PAUSED' }).where(eq(campaigns.id, secondShard.id));
+  await db.update(campaignTargets).set({ status: 'SENT', sentAt: timestamp })
+    .where(and(eq(campaignTargets.campaignId, mainShard.id), eq(campaignTargets.groupJid, 'sent-target@g.us')));
+  await db.update(campaignTargets).set({ status: 'SENDING' })
+    .where(and(eq(campaignTargets.campaignId, mainShard.id), eq(campaignTargets.groupJid, 'sending-target@g.us')));
+
+  const result = await accounts.rebalanceDistribution(distributionId);
+  assert.equal(result.moved, 0, 'a paused shard cannot receive targets');
+  const rows = await db.select({ jid: campaignTargets.groupJid, status: campaignTargets.status, campaignId: campaignTargets.campaignId })
+    .from(campaignTargets).where(eq(campaignTargets.campaignId, mainShard.id));
+  assert.deepEqual(rows.map((row) => [row.jid, row.status]).sort(), [
+    ['paused-target@g.us', 'QUEUED'],
+    ['sending-target@g.us', 'SENDING'],
+    ['sent-target@g.us', 'SENT'],
+  ]);
+  const secondTargets = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, secondShard.id));
+  assert.equal(secondTargets.length, 0);
+});
+
+test('campaign_enabled=false keeps an account out of assignments and moves its pending work away', async () => {
+  const accounts = new AccountService(loggerStub);
+  const disabledId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({
+    id: disabledId, name: `Disabled ${disabledId}`, phone: null, onboardingState: 'STEADY',
+    campaignEnabled: false, createdAt: timestamp, updatedAt: timestamp,
+  });
+  await addGroup('main', 'disabled-group@g.us');
+  await addGroup(disabledId, 'disabled-group@g.us');
+  await markConnected(accounts, 'main');
+  await markConnected(accounts, disabledId);
+
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Disabled account', label: 'Disabled account' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Disabled assignment', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['disabled-group@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string; distributionId: string | null };
+  assert.equal(created.distributionId, null, 'the disabled account is not a participant');
+
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Disabled distribution', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['disabled-group@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, [], { distributionId, sourceAccountId: 'main' });
+  const disabledRuntime = await accounts.get(disabledId);
+  const disabledShard = await disabledRuntime.campaigns.createFromPlan(plan, ['disabled-group@g.us'], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, mainShard.id));
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, disabledShard.id));
+
+  const result = await accounts.rebalanceDistribution(distributionId);
+  assert.equal(result.moved, 1);
+  const shards = await db.select().from(campaigns).where(eq(campaigns.distributionId, distributionId));
+  assert.deepEqual(shards.map((shard) => shard.accountId), ['main'], 'the empty disabled shard is removed');
+  const mainJids = (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, mainShard.id))).map((row) => row.jid);
+  assert.deepEqual(mainJids, ['disabled-group@g.us']);
+  await db.update(campaigns).set({ status: 'STOPPED' }).where(eq(campaigns.id, mainShard.id));
+});
+
+test('a disconnected status shard auto-starts when its account connects', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'autostart-status@g.us');
+  await addGroup(SECOND_ACCOUNT_ID, 'autostart-status@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Auto start', label: 'Auto start' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Auto start status', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['autostart-status@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const ownerShard = await mainRuntime.campaigns.createFromPlan(plan, ['autostart-status@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, ['autostart-status@g.us'], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, ownerShard.id));
+  await db.update(groups).set({ lastStatusSentAt: timestamp })
+    .where(and(eq(groups.accountId, SECOND_ACCOUNT_ID), eq(groups.whatsappGroupJid, 'autostart-status@g.us')));
+
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  await (accounts as unknown as { onAccountConnected: (id: string) => Promise<void> }).onAccountConnected(SECOND_ACCOUNT_ID);
+
+  const [started] = await db.select().from(campaigns).where(eq(campaigns.id, secondShard.id));
+  assert.equal(started.status, 'RUNNING');
+  await accounts.campaignAction(ownerShard.id, 'stop');
 });
 
 test('creating an account starts onboarding at FRESH and references main', async () => {

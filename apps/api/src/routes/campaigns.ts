@@ -50,6 +50,15 @@ export function campaignRoutes(accounts: AccountService) {
     });
     app.post('/api/campaigns/:id/pause', async (request) => accounts.campaignAction(idFrom(request), 'pause'));
     app.post('/api/campaigns/:id/resume', async (request) => accounts.campaignAction(idFrom(request), 'resume'));
+    app.post('/api/campaigns/:id/rebalance', async (request, reply) => {
+      try {
+        const result = await accounts.rebalanceCampaign(idFrom(request));
+        return { ...result, campaign: await accounts.getCampaign(result.campaignId) };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Could not rebalance the campaign.';
+        return reply.code(400).send({ message });
+      }
+    });
     app.post('/api/campaigns/:id/stop', async (request) => accounts.campaignAction(idFrom(request), 'stop'));
     app.post('/api/campaigns/stop-all', async () => accounts.stopAllCampaigns());
     app.delete('/api/campaigns/:id', async (request) => accounts.campaignAction(idFrom(request), 'delete'));

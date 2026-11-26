@@ -1,16 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { resolve } from 'node:path';
 import { assignTargets, combineCampaignShards, type CampaignShardLike } from '../campaigns/coordinator.js';
 import { CampaignService, type CampaignInput } from '../campaigns/service.js';
 import { config } from '../config.js';
 import { db } from '../db/client.js';
-import { campaigns as campaignTable, groups, sourceMessages, whatsappAccounts } from '../db/schema.js';
+import { campaignSources, campaignTargets, campaigns as campaignTable, groups, sourceMessages, whatsappAccounts } from '../db/schema.js';
 import { JoinQueueService } from '../joins/service.js';
 import { OnboardingService } from '../onboarding/service.js';
 import { ScannerService } from '../scanner/service.js';
+import { sendsToday } from '../safety/limits.js';
 import { WhatsAppManager } from '../whatsapp/manager.js';
+
+type CampaignRow = typeof campaignTable.$inferSelect;
+type RebalanceResult = { moved: number; uncoveredPromoted: number };
+const ELIGIBLE_ONBOARDING_STATES = ['RAMP', 'CATCH_UP', 'STEADY'];
 
 const MAIN_ACCOUNT_ID = 'main';
 const ACTIVE_CAMPAIGN_STATUSES = ['DRAFT', 'QUEUED', 'RUNNING', 'PAUSED'];
@@ -27,6 +32,8 @@ export type AccountRuntime = {
 
 export class AccountService {
   private runtimes = new Map<string, AccountRuntime>();
+  private rebalanceChain: Promise<void> = Promise.resolve();
+  private rebalanceTimer: NodeJS.Timeout | null = null;
 
   public constructor(private readonly logger: FastifyBaseLogger) {}
 
@@ -44,6 +51,52 @@ export class AccountService {
         });
       }
     }
+    this.startRebalanceSweep();
+  }
+
+  /** Safety net: rebalance running distributions even without a connect event. */
+  public startRebalanceSweep(): void {
+    if (this.rebalanceTimer) return;
+    this.rebalanceTimer = setInterval(() => {
+      void this.rebalanceRunningDistributions().catch((error: unknown) => {
+        this.logger.warn({ err: error }, 'Campaign rebalance sweep failed');
+      });
+    }, 600_000);
+    this.rebalanceTimer.unref();
+  }
+
+  private async rebalanceRunningDistributions(): Promise<void> {
+    const rows = await db.selectDistinct({ distributionId: campaignTable.distributionId }).from(campaignTable)
+      .where(and(eq(campaignTable.status, 'RUNNING'), isNotNull(campaignTable.distributionId)));
+    for (const row of rows) {
+      if (!row.distributionId) continue;
+      try {
+        await this.rebalanceDistribution(row.distributionId);
+      } catch (error) {
+        this.logger.warn({ err: error, distributionId: row.distributionId }, 'Unable to rebalance a running distribution');
+      }
+    }
+  }
+
+  /** An account came online: start its waiting status shards, then rebalance. */
+  private async onAccountConnected(accountId: string): Promise<void> {
+    const waiting = await db.select().from(campaignTable).where(and(
+      eq(campaignTable.accountId, accountId),
+      eq(campaignTable.deliveryMode, 'GROUP_STATUS'),
+      inArray(campaignTable.status, ['DRAFT', 'QUEUED']),
+    ));
+    for (const shard of waiting) {
+      if (!shard.distributionId) continue;
+      const [running] = await db.select({ id: campaignTable.id }).from(campaignTable)
+        .where(and(eq(campaignTable.distributionId, shard.distributionId), eq(campaignTable.status, 'RUNNING'))).limit(1);
+      if (!running) continue;
+      try {
+        await (await this.get(accountId)).campaigns.start(shard.id);
+      } catch (error) {
+        this.logger.warn({ err: error, campaignId: shard.id, accountId }, 'Unable to auto-start a status shard');
+      }
+    }
+    await this.rebalanceRunningDistributions();
   }
 
   public async list() {
@@ -223,15 +276,206 @@ export class AccountService {
     return { stopped };
   }
 
+  /** Owner plus every healthy, campaign-enabled account past the FRESH warm-up. */
+  // ---- Rebalance ----------------------------------------------------------
+
+  /** Rebalance a campaign card (or any shard id) through its distribution. */
+  public async rebalanceCampaign(id: string): Promise<RebalanceResult & { campaignId: string }> {
+    const rows = await this.shardRowsFor(id);
+    const distributionId = rows[0]?.distributionId ?? null;
+    if (!distributionId) return { moved: 0, uncoveredPromoted: 0, campaignId: id };
+    const result = await this.rebalanceDistribution(distributionId);
+    const after = await db.select({ id: campaignTable.id, accountId: campaignTable.accountId, sourceAccountId: campaignTable.sourceAccountId })
+      .from(campaignTable).where(eq(campaignTable.distributionId, distributionId));
+    const owner = after.find((row) => row.accountId === (row.sourceAccountId ?? row.accountId)) ?? after[0];
+    return { ...result, campaignId: owner?.id ?? id };
+  }
+
+  public async rebalanceDistribution(distributionId: string): Promise<RebalanceResult> {
+    // Serialize rebalances so two triggers cannot move the same target twice.
+    const run = this.rebalanceChain.then(() => this.doRebalanceDistribution(distributionId));
+    this.rebalanceChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async doRebalanceDistribution(distributionId: string): Promise<RebalanceResult> {
+    const shards = await db.select().from(campaignTable).where(eq(campaignTable.distributionId, distributionId)).orderBy(asc(campaignTable.createdAt));
+    if (shards.length === 0) throw new Error('Campaign distribution not found.');
+    const runningShards = shards.filter((shard) => shard.status === 'RUNNING');
+    // Nothing moves while the distribution is paused or stopped.
+    if (runningShards.length === 0) return { moved: 0, uncoveredPromoted: 0 };
+    const ownerId = runningShards[0].sourceAccountId ?? runningShards[0].accountId;
+    const ownerShard = shards.find((shard) => shard.accountId === ownerId) ?? runningShards[0];
+
+    const accountRows = await db.select().from(whatsappAccounts);
+    const eligible = new Set<string>();
+    for (const account of accountRows) {
+      if (!account.campaignEnabled || account.onboardingPausedReason) continue;
+      if (!ELIGIBLE_ONBOARDING_STATES.includes(account.onboardingState)) continue;
+      const status = (await this.get(account.id)).whatsapp.getStatus();
+      if (status.state !== 'CONNECTED' || status.error) continue;
+      eligible.add(account.id);
+    }
+    if (eligible.size === 0) return { moved: 0, uncoveredPromoted: 0 };
+
+    const shardByAccount = new Map(shards.map((shard) => [shard.accountId, shard]));
+    const shardById = new Map(shards.map((shard) => [shard.id, shard]));
+    const targets = await db.select().from(campaignTargets).where(inArray(campaignTargets.campaignId, shards.map((shard) => shard.id)));
+    const memberships = await this.membershipsFor([...eligible], [...new Set(targets.map((target) => target.groupJid))]);
+
+    // Load = pending work plus sends already made today, so a fresh account
+    // with a full daily budget does not absorb extra targets.
+    const loads = new Map<string, number>();
+    for (const accountId of eligible) loads.set(accountId, await sendsToday(accountId));
+    for (const target of targets) {
+      if (target.status !== 'QUEUED' && target.status !== 'WAITING') continue;
+      const accountId = shardById.get(target.campaignId)?.accountId;
+      if (accountId && loads.has(accountId)) loads.set(accountId, (loads.get(accountId) ?? 0) + 1);
+    }
+
+    // Destinations are RUNNING shards only. A DRAFT/QUEUED shard may be used
+    // but is started after the targets have moved; starting it first would let
+    // its worker see an empty target list and complete before the move lands.
+    // PAUSED/STOPPED/COMPLETED shards must be resumed by the operator first.
+    const destinations = new Map<string, string | null>();
+    const startLater = new Map<string, string>();
+    const destinationFor = async (accountId: string): Promise<string | null> => {
+      if (destinations.has(accountId)) return destinations.get(accountId)!;
+      const existing = shardByAccount.get(accountId);
+      let shardId: string | null = null;
+      if (existing) {
+        if (existing.status === 'RUNNING') shardId = existing.id;
+        else if (existing.status === 'DRAFT' || existing.status === 'QUEUED') {
+          shardId = existing.id;
+          startLater.set(existing.id, accountId);
+        }
+      } else {
+        const cloneId = await this.cloneShard(ownerShard, accountId);
+        shardId = cloneId;
+        startLater.set(cloneId, accountId);
+      }
+      destinations.set(accountId, shardId);
+      return shardId;
+    };
+
+    const candidatesFor = (groupJid: string, excludeAccountId: string | null): string[] =>
+      [...eligible]
+        .filter((accountId) => accountId !== excludeAccountId && memberships.get(accountId)?.has(groupJid))
+        .sort((left, right) => (loads.get(left) ?? 0) - (loads.get(right) ?? 0));
+
+    let moved = 0;
+    let uncoveredPromoted = 0;
+    for (const target of targets) {
+      if (target.status === 'UNCOVERED') {
+        let accountId: string | null = null;
+        for (const candidate of candidatesFor(target.groupJid, null)) {
+          if (await destinationFor(candidate)) { accountId = candidate; break; }
+        }
+        if (!accountId) continue;
+        const destinationId = destinations.get(accountId)!;
+        await db.update(campaignTargets).set({
+          campaignId: destinationId, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0,
+        }).where(eq(campaignTargets.id, target.id));
+        loads.set(accountId, (loads.get(accountId) ?? 0) + 1);
+        uncoveredPromoted += 1;
+        continue;
+      }
+      // Only pending targets move; SENT/SENDING/FAILED/CANCELLED stay put.
+      if (target.status !== 'QUEUED' && target.status !== 'WAITING') continue;
+      const sourceShard = shardById.get(target.campaignId);
+      // A paused or stopped shard is frozen until the operator resumes it.
+      if (!sourceShard || sourceShard.status !== 'RUNNING') continue;
+      const sourceAccountId = sourceShard.accountId;
+      const sourceHealthy = eligible.has(sourceAccountId) && Boolean(memberships.get(sourceAccountId)?.has(target.groupJid));
+      const sourceLoad = loads.get(sourceAccountId) ?? 0;
+      let accountId: string | null = null;
+      for (const candidate of candidatesFor(target.groupJid, sourceAccountId)) {
+        // Voluntary moves need a meaningfully lighter account. Mandatory moves
+        // (source offline, disabled, FRESH, or no longer a member) accept the
+        // least-loaded member regardless.
+        if (sourceHealthy && !((loads.get(candidate) ?? 0) + 1 < sourceLoad)) break;
+        if (await destinationFor(candidate)) { accountId = candidate; break; }
+      }
+      if (!accountId) continue;
+      const destinationId = destinations.get(accountId)!;
+      const [conflict] = await db.select({ id: campaignTargets.id }).from(campaignTargets)
+        .where(and(eq(campaignTargets.campaignId, destinationId), eq(campaignTargets.groupJid, target.groupJid))).limit(1);
+      if (conflict) continue;
+      await db.insert(campaignTargets).values({
+        id: randomUUID(), campaignId: destinationId, groupJid: target.groupJid, groupName: target.groupName,
+        position: target.position, status: target.status, scheduledAt: target.scheduledAt, sentAt: null,
+        errorMessage: target.errorMessage, attemptCount: target.attemptCount,
+      });
+      await db.delete(campaignTargets).where(eq(campaignTargets.id, target.id));
+      loads.set(sourceAccountId, Math.max(0, sourceLoad - 1));
+      loads.set(accountId, (loads.get(accountId) ?? 0) + 1);
+      moved += 1;
+    }
+
+    // Drop non-owner shards left with nothing to do; the owner shard stays as
+    // the card even when it is empty (an all-uncovered campaign waits there).
+    const remaining = await db.select({ campaignId: campaignTargets.campaignId }).from(campaignTargets)
+      .where(inArray(campaignTargets.campaignId, shards.map((shard) => shard.id)));
+    const counts = new Map<string, number>();
+    for (const row of remaining) counts.set(row.campaignId, (counts.get(row.campaignId) ?? 0) + 1);
+    for (const shard of shards) {
+      if (shard.accountId === ownerId) continue;
+      if ((counts.get(shard.id) ?? 0) > 0) continue;
+      await db.delete(campaignTable).where(eq(campaignTable.id, shard.id));
+    }
+    // Only now wake the destination workers: their targets are in place.
+    for (const [campaignId, accountId] of startLater) {
+      const [shard] = await db.select({ status: campaignTable.status }).from(campaignTable)
+        .where(eq(campaignTable.id, campaignId)).limit(1);
+      if (!shard || (shard.status !== 'DRAFT' && shard.status !== 'QUEUED')) continue;
+      try {
+        await (await this.get(accountId)).campaigns.start(campaignId);
+      } catch (error) {
+        this.logger.warn({ err: error, accountId, campaignId, distributionId }, 'Unable to start a rebalanced campaign shard');
+      }
+    }
+    return { moved, uncoveredPromoted };
+  }
+
+  /** Clone a shard's plan and source pool, not its targets or history. */
+  private async cloneShard(ownerShard: CampaignRow, accountId: string): Promise<string> {
+    const id = randomUUID();
+    const createdAt = now();
+    const sources = await db.select({ sourceMessageId: campaignSources.sourceMessageId, position: campaignSources.position })
+      .from(campaignSources).where(eq(campaignSources.campaignId, ownerShard.id)).orderBy(asc(campaignSources.position));
+    await db.insert(campaignTable).values({
+      id, accountId, distributionId: ownerShard.distributionId ?? null,
+      sourceAccountId: ownerShard.sourceAccountId ?? ownerShard.accountId,
+      name: ownerShard.name, sourceMessageReference: ownerShard.sourceMessageReference,
+      status: 'DRAFT', intervalSeconds: 0, intervalSecondsList: '[0]',
+      dailyRunTime: ownerShard.dailyRunTime, nextRunAt: null, lastRunAt: null,
+      scheduleConfig: ownerShard.scheduleConfig, autoAddJoinedGroups: ownerShard.autoAddJoinedGroups,
+      shuffleOrder: ownerShard.shuffleOrder, deliveryMode: ownerShard.deliveryMode,
+      targetAllGroups: ownerShard.targetAllGroups, createdAt, startedAt: null, completedAt: null,
+    });
+    for (const source of sources) {
+      await db.insert(campaignSources).values({
+        id: randomUUID(), campaignId: id, sourceMessageId: source.sourceMessageId,
+        position: source.position, createdAt,
+      });
+    }
+    return id;
+  }
+
   private async eligibleParticipantIds(ownerId: string): Promise<string[]> {
-    const accounts = await db.select({ id: whatsappAccounts.id }).from(whatsappAccounts).orderBy(asc(whatsappAccounts.createdAt));
+    const accounts = await db.select().from(whatsappAccounts).orderBy(asc(whatsappAccounts.createdAt));
     const participants = [ownerId];
     for (const account of accounts) {
       if (account.id === ownerId) continue;
+      if (!account.campaignEnabled) continue;
+      if (account.onboardingPausedReason) continue;
+      if (!ELIGIBLE_ONBOARDING_STATES.includes(account.onboardingState)) continue;
       const runtime = await this.get(account.id);
       // Only a live connection can deliver its shard. A linked but offline
       // account joins future campaigns once it is back online.
-      if (runtime.whatsapp.getStatus().state === 'CONNECTED') participants.push(account.id);
+      const status = runtime.whatsapp.getStatus();
+      if (status.state !== 'CONNECTED' || status.error) continue;
+      participants.push(account.id);
     }
     return participants;
   }
@@ -304,6 +548,17 @@ export class AccountService {
     });
     const runtime = { id: accountId, scanner, whatsapp, campaigns, joins, onboarding };
     this.runtimes.set(accountId, runtime);
+    whatsapp.subscribe((status) => {
+      if (status.state !== 'CONNECTED') return;
+      void this.onAccountConnected(accountId).catch((error: unknown) => {
+        this.logger.warn({ err: error, accountId }, 'Account connect campaign handling failed');
+      });
+    });
+    whatsapp.subscribeGroupJoined(() => {
+      void this.rebalanceRunningDistributions().catch((error: unknown) => {
+        this.logger.warn({ err: error, accountId }, 'Group-join campaign rebalance failed');
+      });
+    });
     if (onboarding) onboarding.start();
     else joins.start();
     return runtime;
