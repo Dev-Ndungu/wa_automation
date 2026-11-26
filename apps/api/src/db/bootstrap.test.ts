@@ -21,6 +21,16 @@ test('bootstrap adds group-status columns and does not pause existing status cam
   const groupColumns = await db.all<{ name: string }>(sql`PRAGMA table_info(groups)`);
   assert.ok(groupColumns.some((column) => column.name === 'last_status_sent_at'));
   assert.ok(groupColumns.some((column) => column.name === 'community_parent_jid'));
+  assert.ok(groupColumns.some((column) => column.name === 'is_admin'));
+  assert.ok((await db.all<{ name: string }>(sql`PRAGMA table_info(whatsapp_accounts)`)).some((c) => c.name === 'onboarding_state'));
+  assert.ok((await db.all<{ name: string }>(sql`PRAGMA table_info(whatsapp_accounts)`)).some((c) => c.name === 'campaign_enabled'));
+  assert.ok((await db.all<{ name: string }>(sql`PRAGMA table_info(whatsapp_accounts)`)).some((c) => c.name === 'reference_account_id'));
+  assert.ok((await db.all<{ name: string }>(sql`PRAGMA table_info(join_queue)`)).some((c) => c.name === 'source'));
+  for (const table of ['onboarding_daily', 'group_invite_links', 'group_activity']) {
+    assert.ok((await db.all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type='table' AND name=${table}`)).length === 1);
+  }
+  const [mainAccount] = await db.all<{ onboarding_state: string }>(sql`SELECT onboarding_state FROM whatsapp_accounts WHERE id='main'`);
+  assert.equal(mainAccount.onboarding_state, 'STEADY');
 
   const timestamp = new Date().toISOString();
   await db.run(sql`INSERT INTO source_messages (id, account_id, chat_jid, message_id, payload, preview, created_at)
