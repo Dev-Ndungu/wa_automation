@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { campaignTargets, campaigns, groups, whatsappAccounts } from '../db/schema.js';
 
@@ -479,6 +479,86 @@ test('editing a stopped distribution with an emptied shard does not throw', asyn
   });
   const [secondAfter] = await db.select().from(campaigns).where(eq(campaigns.id, secondShard.id));
   assert.equal(secondAfter.status, 'STOPPED');
+});
+
+test('switching the source account retires the old host uncovered rows', async () => {
+  const accounts = new AccountService(loggerStub);
+  const thirdId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({
+    id: thirdId, name: `Switch third ${thirdId}`, phone: null,
+    onboardingState: 'STEADY', createdAt: timestamp, updatedAt: timestamp,
+  });
+  await addGroup('main', 'switch-covered@g.us');
+  await addGroup(SECOND_ACCOUNT_ID, 'switch-b@g.us');
+  await addGroup(thirdId, 'switch-ghost@g.us');
+  await markConnected(accounts, 'main');
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Switch', label: 'Switch' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Switch source', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['switch-covered@g.us', 'switch-ghost@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, ['switch-covered@g.us'], {
+    distributionId, sourceAccountId: 'main', uncoveredJids: ['switch-ghost@g.us'],
+  });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, [], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(inArray(campaigns.id, [mainShard.id, secondShard.id]));
+  await db.update(groups).set({ lastCampaignSentAt: timestamp });
+
+  const secondCaptured = await secondRuntime.campaigns.captureManualSource({ text: 'Switch B', label: 'Switch B' });
+  await accounts.updateCampaign(mainShard.id, {
+    name: 'Switch source', sourceMessageId: undefined, sourceMessageIds: [secondCaptured.sources[0].id],
+    groupJids: ['switch-b@g.us'], schedule: { type: 'ONCE' },
+  });
+  const ghostRows = await db.select().from(campaignTargets).where(eq(campaignTargets.groupJid, 'switch-ghost@g.us'));
+  assert.equal(ghostRows.length, 1, 'no duplicate uncovered row across shards');
+  assert.equal(ghostRows[0].status, 'CANCELLED', 'the removed uncovered group is retired');
+
+  await markConnected(accounts, thirdId);
+  await accounts.rebalanceDistribution(distributionId);
+  const sendableGhost = await db.select().from(campaignTargets).where(and(
+    eq(campaignTargets.groupJid, 'switch-ghost@g.us'),
+    inArray(campaignTargets.status, ['QUEUED', 'WAITING']),
+  ));
+  assert.equal(sendableGhost.length, 0, 'a removed group is never promoted back into the campaign');
+  await accounts.campaignAction(mainShard.id, 'stop');
+});
+
+test('re-adding a removed group queues it again', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'readd@g.us');
+  await addGroup('main', 'readd-hold@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Readd', label: 'Readd' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Readd', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['readd@g.us', 'readd-hold@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string };
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, created.id));
+  await db.update(groups).set({ lastCampaignSentAt: timestamp }).where(eq(groups.accountId, 'main'));
+
+  await accounts.updateCampaign(created.id, {
+    name: 'Readd', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['readd-hold@g.us'], schedule: { type: 'ONCE' },
+  });
+  let [removed] = await db.select().from(campaignTargets)
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'readd@g.us')));
+  assert.equal(removed.status, 'CANCELLED');
+
+  await accounts.updateCampaign(created.id, {
+    name: 'Readd', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['readd@g.us', 'readd-hold@g.us'], schedule: { type: 'ONCE' },
+  });
+  [removed] = await db.select().from(campaignTargets)
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'readd@g.us')));
+  assert.ok(['QUEUED', 'WAITING'].includes(removed.status), `expected queued, got ${removed.status}`);
+  await accounts.campaignAction(created.id, 'stop');
 });
 
 test('a single-account campaign becomes a distribution when another member connects', async () => {

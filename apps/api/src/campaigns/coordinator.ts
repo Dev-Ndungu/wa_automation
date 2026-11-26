@@ -28,6 +28,26 @@ export type CampaignAccountSummary = {
 
 export type TargetAssignment = { assigned: Map<string, string[]>; uncovered: string[] };
 
+// Serializes distribution-level work (edits, reconcile, rebalance, auto-add).
+// Cross-shard duplication cannot be prevented by the per-shard unique index,
+// so every read-check-write over a distribution's targets takes this lock.
+const distributionQueues = new Map<string, Promise<void>>();
+
+export async function withDistributionLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = distributionQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  distributionQueues.set(key, tail);
+  await previous;
+  try {
+    return await run();
+  } finally {
+    release();
+    if (distributionQueues.get(key) === tail) distributionQueues.delete(key);
+  }
+}
+
 /**
  * Split target groups across the accounts that are members of each group,
  * always choosing the participant with the fewest groups so far. The first

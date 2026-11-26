@@ -299,6 +299,49 @@ test('a campaign with an uncovered group never sends to it or completes', async 
   assert.equal(afterStop.status, 'STOPPED');
 });
 
+test('resume never releases a target whose send is still in flight', async () => {
+  await insertGroup('inflight@g.us', 'In flight');
+  let releaseSend!: () => void;
+  const sendGate = new Promise<void>((resolve) => { releaseSend = resolve; });
+  const slowStub = {
+    ...whatsappStub,
+    getSocket: () => ({
+      sendMessage: async (jid: string, content: Record<string, unknown>) => {
+        await sendGate;
+        sentCalls.push({ jid, content });
+      },
+    }),
+  } as unknown as WhatsAppManager;
+  const slow = new CampaignService(slowStub, loggerStub, 'main', {
+    minSendGapSeconds: 0, sendGapSeconds: () => 0, warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0, dailyBudgetResetMs: () => 300, sendWindowDelayMs: () => 0,
+  });
+  const captured = await slow.captureManualSource({ text: 'In flight', label: 'In flight' });
+  const created = await slow.create({
+    name: 'In flight', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['inflight@g.us'], schedule: { type: 'ONCE' }, shuffleOrder: false,
+  } as never);
+  await slow.runNow(created.id);
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const [target] = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+      .where(eq(campaignTargets.campaignId, created.id));
+    if (target?.status === 'SENDING') break;
+    if (Date.now() >= deadline) assert.fail('the target never started sending');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+
+  await slow.pause(created.id);
+  await slow.resume(created.id);
+  const [stillSending] = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, created.id));
+  assert.equal(stillSending.status, 'SENDING', 'an in-flight send is never healed back to QUEUED');
+
+  releaseSend();
+  await waitForTargetsSent(created.id, 10_000, 1);
+  await waitForCampaignStatus(created.id, 'COMPLETED');
+});
+
 test('campaign list stays lightweight while the detail keeps the editable source', async () => {
   const captured = await service.captureManualSource({
     text: 'List caption',

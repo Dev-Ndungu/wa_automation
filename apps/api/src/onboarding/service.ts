@@ -34,6 +34,7 @@ export type OnboardingSnapshot = {
  */
 export class OnboardingService {
   private timer: NodeJS.Timeout | null = null;
+  private sweeping = false;
   private readonly reference?: OnboardingReference;
   private readonly now: () => Date;
   private readonly rng: () => number;
@@ -71,14 +72,26 @@ export class OnboardingService {
   }
 
   public async sweep(): Promise<void> {
+    // A sweep may await a long quiet-block wait; the 60s timer must not start
+    // an overlapping sweep for the same account.
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      await this.sweepOnce();
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private async sweepOnce(): Promise<void> {
     const account = await this.account();
     if (!account) return;
     const status = this.whatsapp.getStatus();
-    if (!account.onboardingPausedReason && this.isRefused(status)) {
+    if (account.onboardingPausedReason === null && this.isRefused(status)) {
       await this.pause('The account was refused or logged out; onboarding is paused until it is relinked and healthy.');
       return;
     }
-    if (account.onboardingPausedReason || status.state !== 'CONNECTED') return;
+    if (account.onboardingPausedReason !== null || status.state !== 'CONNECTED') return;
 
     const stage = await this.advanceStage(account);
     const daily = await this.dailyState(stage);

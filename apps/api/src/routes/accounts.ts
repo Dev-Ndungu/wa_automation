@@ -34,7 +34,7 @@ export function accountRoutes(accounts: AccountService) {
         if (!runtime.onboarding) return reply.code(400).send({ message: 'The main account does not use onboarding.' });
         const parsed = onboardingPause.safeParse(request.body ?? {});
         if (!parsed.success) return reply.code(400).send({ message: 'Invalid pause request.' });
-        await runtime.onboarding.pause(parsed.data.reason ?? 'Paused by the operator.');
+        await runtime.onboarding.pause(parsed.data.reason?.trim() || 'Paused by the operator.');
         return await runtime.onboarding.snapshot();
       } catch (error) {
         return reply.code(404).send({ message: error instanceof Error ? error.message : 'Account not found.' });

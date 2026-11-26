@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Buffer } from 'node:buffer';
-import { and, asc, eq, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lte, ne, notInArray, or, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import sharp from 'sharp';
 import { db } from '../db/client.js';
@@ -12,6 +12,7 @@ import type { GroupStatusContent } from '../whatsapp/group-status.js';
 import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, drawCampaignWarmupSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawSendGapSeconds, drawStatusGroupCooldownMs, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, millisecondsUntilSendWindowOpens, recordSend, SEND_DAILY_LIMIT, SEND_GAP, sendsToday, STATUS_GROUP_COOLDOWN } from '../safety/limits.js';
 import { canDeliverTarget, cooldownWarnings, type CampaignSchedule, validateExplicitTargets, validateSchedule } from './policy.js';
 import { lastGroupSend, recordGroupSend, reserveGroupSend } from './group-activity.js';
+import { withDistributionLock } from './coordinator.js';
 
 const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
@@ -218,6 +219,9 @@ export class CampaignService {
   // sends holds across concurrent campaigns, not just inside one campaign.
   private accountSendQueue: Promise<void> = Promise.resolve();
   private lastSendAtMs = 0;
+  // Targets this process is actively sending. resume()/start() must not heal
+  // these back to QUEUED: the network call may still be in flight.
+  private readonly inFlightTargets = new Set<string>();
   // Last successful targetAllGroups reconciliation per campaign, in ms.
   private lastAllGroupReconcile = new Map<string, number>();
   // After the connection returns, sends stay gated until this wall-clock time.
@@ -743,7 +747,7 @@ export class CampaignService {
       dailyRunTime: plan.schedule.type === 'DAILY' ? plan.schedule.time : null, scheduleConfig, sourceAccountId: sourceOwner,
       autoAddJoinedGroups: plan.autoAddJoinedGroups, shuffleOrder: plan.shuffleOrder, targetAllGroups: plan.targetAllGroups, nextRunAt,
       lastRunAt: campaign.status === 'RUNNING' ? campaign.lastRunAt : null,
-      completedAt: campaign.status === 'COMPLETED' ? null : campaign.completedAt,
+      completedAt: campaign.completedAt,
     }).where(eq(campaigns.id, id));
     await this.syncCampaignSources(id, plan.sourceIds);
     if (campaign.status === 'RUNNING') {
@@ -768,7 +772,9 @@ export class CampaignService {
             status: 'UNCOVERED', scheduledAt: null, sentAt: null, attemptCount: 0, groupName: name,
             errorMessage: 'Waiting for an account that is a member of this group.',
           }).where(eq(campaignTargets.id, target.id));
-        } else if (covered.has(target.groupJid) && target.status === 'UNCOVERED') {
+        } else if (covered.has(target.groupJid) && (target.status === 'UNCOVERED' || target.status === 'CANCELLED')) {
+          // Re-adding a group that was previously uncovered or removed from a
+          // live edit queues it again instead of leaving it stranded.
           await db.update(campaignTargets).set({
             status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, attemptCount: 0, groupName: name, errorMessage: null,
           }).where(eq(campaignTargets.id, target.id));
@@ -850,8 +856,13 @@ export class CampaignService {
 
   /** Reset rows stranded in SENDING by a crashed process or an older build. */
   private async releaseStuckSendingRows(id: string): Promise<void> {
+    const inFlight = [...this.inFlightTargets];
     await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: null })
-      .where(and(eq(campaignTargets.campaignId, id), eq(campaignTargets.status, 'SENDING')));
+      .where(and(
+        eq(campaignTargets.campaignId, id),
+        eq(campaignTargets.status, 'SENDING'),
+        inFlight.length > 0 ? notInArray(campaignTargets.id, inFlight) : undefined,
+      ));
   }
 
   public async stop(id: string) {
@@ -860,7 +871,7 @@ export class CampaignService {
     this.clearAutoResumeTimer(id);
     await db.update(campaigns).set({ status: 'STOPPED', completedAt, pauseReason: null, autoResumeAt: null }).where(eq(campaigns.id, id));
     await db.update(campaignTargets).set({ status: 'CANCELLED' })
-      .where(and(eq(campaignTargets.campaignId, id), inArray(campaignTargets.status, ['QUEUED', 'WAITING'])));
+      .where(and(eq(campaignTargets.campaignId, id), inArray(campaignTargets.status, ['QUEUED', 'WAITING', 'UNCOVERED'])));
     // Mirror delete(): wake the sleeping loop so it exits instead of waiting
     // out its timer.
     this.wakeWorker(id);
@@ -915,21 +926,26 @@ export class CampaignService {
       // Only the owner's joins may expand a distribution; an onboarding join
       // on a fresh account must never silently grow a campaign.
       if (campaign.distributionId && campaign.sourceAccountId !== this.accountId) continue;
-      const existing = await db.select({ id: campaignTargets.id }).from(campaignTargets)
-        .where(and(eq(campaignTargets.campaignId, campaign.id), eq(campaignTargets.groupJid, group.jid))).limit(1);
-      if (existing.length) continue;
-      // A distributed campaign must send to a group once, not once per shard.
-      if (campaign.distributionId) {
-        const [shared] = await db.select({ id: campaignTargets.id }).from(campaignTargets)
-          .innerJoin(campaigns, eq(campaignTargets.campaignId, campaigns.id))
-          .where(and(eq(campaigns.distributionId, campaign.distributionId), eq(campaignTargets.groupJid, group.jid))).limit(1);
-        if (shared) continue;
-      }
-      const rows = await db.select({ position: campaignTargets.position }).from(campaignTargets).where(eq(campaignTargets.campaignId, campaign.id)).orderBy(asc(campaignTargets.position));
-      const position = (rows.at(-1)?.position ?? -1) + 1;
-      await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: campaign.id, groupJid: group.jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
-      if (campaign.status === 'RUNNING') this.runWorker(campaign.id);
-      this.logger.info({ campaignId: campaign.id, groupJid: group.jid }, 'Added newly joined group to campaign');
+      const key = campaign.distributionId ? `distribution:${campaign.distributionId}` : `campaign:${campaign.id}`;
+      await withDistributionLock(key, async () => {
+        const [fresh] = await db.select({ status: campaigns.status }).from(campaigns).where(eq(campaigns.id, campaign.id)).limit(1);
+        if (!fresh || !['DRAFT', 'QUEUED', 'RUNNING', 'PAUSED'].includes(fresh.status)) return;
+        const existing = await db.select({ id: campaignTargets.id }).from(campaignTargets)
+          .where(and(eq(campaignTargets.campaignId, campaign.id), eq(campaignTargets.groupJid, group.jid))).limit(1);
+        if (existing.length) return;
+        // A distributed campaign must send to a group once, not once per shard.
+        if (campaign.distributionId) {
+          const [shared] = await db.select({ id: campaignTargets.id }).from(campaignTargets)
+            .innerJoin(campaigns, eq(campaignTargets.campaignId, campaigns.id))
+            .where(and(eq(campaigns.distributionId, campaign.distributionId), eq(campaignTargets.groupJid, group.jid))).limit(1);
+          if (shared) return;
+        }
+        const rows = await db.select({ position: campaignTargets.position }).from(campaignTargets).where(eq(campaignTargets.campaignId, campaign.id)).orderBy(asc(campaignTargets.position));
+        const position = (rows.at(-1)?.position ?? -1) + 1;
+        await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: campaign.id, groupJid: group.jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
+        if (fresh.status === 'RUNNING') this.runWorker(campaign.id);
+        this.logger.info({ campaignId: campaign.id, groupJid: group.jid }, 'Added newly joined group to campaign');
+      });
     }
   }
 
@@ -946,6 +962,15 @@ export class CampaignService {
     // targetAllGroups is a distribution-level view of the owner's groups. A
     // non-owner shard must not reconcile its own extra groups into the campaign.
     if (campaign.distributionId && campaign.sourceAccountId !== this.accountId) return;
+    const key = campaign.distributionId ? `distribution:${campaign.distributionId}` : `campaign:${campaignId}`;
+    await withDistributionLock(key, () => this.reconcileAllGroupTargetsLocked(campaignId, liveJids, campaign));
+  }
+
+  private async reconcileAllGroupTargetsLocked(
+    campaignId: string,
+    liveJids: string[],
+    campaign: { distributionId: string | null },
+  ): Promise<void> {
     const existing = await db.select({ id: campaignTargets.id, groupJid: campaignTargets.groupJid, status: campaignTargets.status, position: campaignTargets.position })
       .from(campaignTargets).where(eq(campaignTargets.campaignId, campaignId));
     const known = new Set(existing.map((target) => target.groupJid));
@@ -1172,6 +1197,7 @@ export class CampaignService {
         .where(and(eq(campaignTargets.id, target.id), inArray(campaignTargets.status, ['QUEUED', 'WAITING'])))
         .returning({ id: campaignTargets.id });
       if (claimed.length === 0) continue;
+      this.inFlightTargets.add(target.id);
       // Consume the warm-up set by start()/runNow() once per worker pass, in
       // chunks so stop/pause/delete can wake the loop early.
       const warmupSeconds = this.pendingWarmups.get(id);
@@ -1192,10 +1218,12 @@ export class CampaignService {
           status: fresh?.status === 'STOPPED' ? 'CANCELLED' : 'QUEUED',
           errorMessage: fresh?.status === 'STOPPED' ? 'Campaign was stopped before this send.' : null,
         }).where(eq(campaignTargets.id, target.id));
+        this.inFlightTargets.delete(target.id);
         return;
       }
       if (this.whatsapp.getStatus().state !== 'CONNECTED') {
         await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: null }).where(eq(campaignTargets.id, target.id));
+        this.inFlightTargets.delete(target.id);
         return;
       }
       // Two accounts can read the same empty cooldown row between checks. The
@@ -1214,6 +1242,7 @@ export class CampaignService {
           scheduledAt: new Date(Date.now() + (statusMode ? drawStatusGroupCooldownMs() : drawGroupCooldownMs())).toISOString(),
           errorMessage: null,
         }).where(eq(campaignTargets.id, target.id));
+        this.inFlightTargets.delete(target.id);
         continue;
       }
       // Hoisted so the catch below can use it if loading the sources throws.
@@ -1320,6 +1349,8 @@ export class CampaignService {
         this.consecutiveSendFailures += 1;
         if (this.consecutiveSendFailures >= CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) await this.tripCircuitBreaker();
         await wait(this.pacing.sendGapSeconds() * 1_000);
+      } finally {
+        this.inFlightTargets.delete(target.id);
       }
     }
   }

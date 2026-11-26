@@ -169,12 +169,23 @@ export class JoinQueueService {
     policy: JoinPolicy = policyFor('STEADY', true),
     quietBlocks: QuietBlock[] = [],
   ): Promise<void> {
+    // Serialize the whole gate-check-and-join. Two overlapping kicks must not
+    // both pass the gates and attempt the same QUEUED row.
     if (this.processing) return;
+    this.processing = true;
+    try {
+      await this.processNextDueLocked(policy, quietBlocks);
+    } finally {
+      this.processing = false;
+    }
+  }
+
+  private async processNextDueLocked(policy: JoinPolicy, quietBlocks: QuietBlock[]): Promise<void> {
     // The operator pause must cover every path, including a manual queue kick
     // from the dashboard, not only the onboarding timer.
     const [account] = await db.select({ paused: whatsappAccounts.onboardingPausedReason }).from(whatsappAccounts)
       .where(eq(whatsappAccounts.id, this.accountId)).limit(1);
-    if (account?.paused) return;
+    if (account && account.paused !== null) return;
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
     if (millisecondsUntilJoinWindowOpens() > 0) return;
     if (insideQuietBlocks(quietBlocks)) return;
@@ -190,7 +201,6 @@ export class JoinQueueService {
       if (target - elapsed > 0) return;
     }
 
-    this.processing = true;
     try {
       // The gap has already been enforced above; asking joinGroup to wait
       // again would double the effective pacing. Quiet blocks are still passed
@@ -217,8 +227,6 @@ export class JoinQueueService {
           .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId)));
         this.logger.warn({ accountId: this.accountId, inviteCode: next.inviteCode, err: error }, 'Bulk join queue: join failed');
       }
-    } finally {
-      this.processing = false;
     }
   }
 
@@ -250,11 +258,13 @@ export class JoinQueueService {
   }
 
   private isRetryableJoinError(message: string): boolean {
-    return /not connected|limit reached|try again/i.test(message);
+    return /not connected|limit reached|try again|forbidden|403|not-authorized|reset|timed out|connection/i.test(message);
   }
 
   private isExpiredInviteError(message: string): boolean {
-    return /item-not-found|gone|not-authorized|forbidden|expired|invalid|revoked|reset/i.test(message);
+    // Only invite-specific failures invalidate the cached link; an account
+    // 403/reset must stay retryable and must not burn the cache.
+    return /item-not-found|gone|invite[^]*?(expired|revoked|invalid|not-found)/i.test(message);
   }
 }
 

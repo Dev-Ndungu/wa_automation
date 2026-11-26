@@ -116,6 +116,23 @@ test('a paused account never joins, even from a manual queue kick', async () => 
     assert.deepEqual(joinedCodes, []);
     const [row] = await db.select().from(joinQueue).where(eq(joinQueue.accountId, 'paused-joins'));
     assert.equal(row.status, 'QUEUED');
+
+    // A stored empty reason still means paused.
+    await db.update(whatsappAccounts).set({ onboardingPausedReason: '' }).where(eq(whatsappAccounts.id, 'paused-joins'));
+    await service.processNextDue();
+    assert.deepEqual(joinedCodes, []);
+  });
+});
+
+test('overlapping kicks attempt a queued link once', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.delete(actionLog);
+    const joinedCodes: string[] = [];
+    const service = new JoinQueueService(whatsappStub('CONNECTED', joinedCodes), loggerStub);
+    await service.enqueue({ links: ['https://chat.whatsapp.com/CONC1'] });
+    await Promise.all([service.processNextDue(), service.processNextDue()]);
+    assert.deepEqual(joinedCodes, ['CONC1']);
   });
 });
 

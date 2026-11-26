@@ -491,6 +491,8 @@ export class WhatsAppManager {
       while (insideQuietBlocks(quietBlocks)) {
         await wait(Math.max(1_000, Math.min(millisecondsUntilQuietBlockEnds(quietBlocks), 3_600_000)));
       }
+      // The quiet wait can cross the end of the daytime window.
+      if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
       const groupJid = await this.socket.groupAcceptInvite(inviteCode);
       if (!groupJid) throw new Error('WhatsApp did not confirm that the group was joined.');
       try {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { aggregateStatus, assignTargets, combineCampaignShards } from './coordinator.js';
+import { aggregateStatus, assignTargets, combineCampaignShards, withDistributionLock } from './coordinator.js';
 
 test('assignTargets balances groups across accounts that are members', () => {
   const memberships = new Map([
@@ -53,6 +53,23 @@ test('combineCampaignShards sums progress and reports each account', () => {
     ['Main', 1, 2],
     ['Second', 1, 2],
   ]);
+});
+
+test('withDistributionLock serializes work for the same key', async () => {
+  const events: string[] = [];
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const first = withDistributionLock('lock-test', async () => {
+    events.push('first-start');
+    await firstGate;
+    events.push('first-end');
+  });
+  const second = withDistributionLock('lock-test', async () => { events.push('second-start'); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(events, ['first-start']);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ['first-start', 'first-end', 'second-start']);
 });
 
 test('aggregateStatus prefers live states over terminal shard states', () => {
