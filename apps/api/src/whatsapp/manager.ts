@@ -1,4 +1,4 @@
-import makeWASocket, { Browsers, DisconnectReason, fetchLatestWaWebVersion, generateMessageID, useMultiFileAuthState } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestWaWebVersion, generateMessageID, jidDecode, useMultiFileAuthState } from '@whiskeysockets/baileys';
 import type { BinaryNode, ConnectionState, GroupMetadata, proto, WASocket } from '@whiskeysockets/baileys';
 import { buildGroupStatusInner, createGroupStatusWrapper, GROUP_STATUS_META } from './group-status.js';
 import type { GroupStatusContent, GroupStatusSecretMode } from './group-status.js';
@@ -14,7 +14,8 @@ import { db } from '../db/client.js';
 import { groups, whatsappAccounts } from '../db/schema.js';
 import { config } from '../config.js';
 import { ScannerService } from '../scanner/service.js';
-import { burstJoinDenied, dailyJoinDenied, drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, joinsInWindow, joinsToday, lastJoinAt, recordJoin, RECONNECT_BACKOFF_TIERS, requiredJoinDelaySeconds } from '../safety/limits.js';
+import { drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, JOIN_PACING, joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilJoinWindowOpens, recordJoin, RECONNECT_BACKOFF_TIERS } from '../safety/limits.js';
+import type { JoinPolicy } from '../onboarding/policy.js';
 
 export type WhatsAppStatus = {
   state: 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED' | 'LOGGED_OUT';
@@ -34,6 +35,14 @@ const whatsappWebVersion: [number, number, number] = [2, 3000, 1043857760];
 // which no real browser would send; a plain Safari-on-macOS profile looks like
 // an ordinary WhatsApp Web link and removes the most obvious self-report.
 const whatsappBrowser = Browsers.macOS('Safari');
+
+/** The manual/default join policy: the existing frozen limits. */
+const DEFAULT_JOIN_POLICY: JoinPolicy = {
+  dailyCap: JOIN_DAILY_LIMIT,
+  burst: { limit: JOIN_BURST.limit, windowMinutes: JOIN_BURST.windowMinutes },
+  gapSeconds: { min: JOIN_PACING.minSeconds, max: JOIN_PACING.maxSeconds },
+  quietBlocks: { count: [0, 0], minutes: [0, 0] },
+};
 
 export class WhatsAppManager {
   private static readonly AUTH_MIRROR_INTERVAL_MS = 5 * 60_000;
@@ -421,16 +430,31 @@ export class WhatsAppManager {
    * Name and description are only overwritten when WhatsApp provides them, so
    * a partial event (for example groups.update) can never blank a known name.
    */
-  private async upsertGroups(metadata: Array<{ id: string; subject?: string; desc?: string; linkedParent?: string }>): Promise<void> {
+  private async upsertGroups(metadata: Array<{ id: string; subject?: string; desc?: string; linkedParent?: string; participants?: Array<{ id: string; admin?: string | null }> }>): Promise<void> {
     if (metadata.length === 0) return;
     const syncedAt = now();
+    const meUsers = new Set(
+      [this.socket?.user?.id, this.socket?.user?.lid]
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => jidDecode(value)?.user)
+        .filter((value): value is string => typeof value === 'string'),
+    );
     // One transaction for the whole sync: a few hundred autocommitted upserts
     // made group refreshes (and every "Edit campaign") wait on the disk.
     await db.transaction(async (tx) => {
       for (const group of metadata) {
+        const isAdmin = group.participants === undefined
+          ? undefined
+          : group.participants.some((participant) => {
+              const user = jidDecode(participant.id)?.user;
+              return typeof user === 'string'
+                && meUsers.has(user)
+                && (participant.admin === 'admin' || participant.admin === 'superadmin');
+            });
         await tx.insert(groups).values({
           id: randomUUID(), accountId: this.accountId, whatsappGroupJid: group.id, name: group.subject || group.id, description: group.desc ?? null,
           communityParentJid: group.linkedParent ?? null,
+          isAdmin: isAdmin ?? false,
           isTarget: false, isScannerEnabled: true, isExcluded: false, lastSyncedAt: syncedAt, createdAt: syncedAt, updatedAt: syncedAt,
         }).onConflictDoUpdate({
           target: [groups.accountId, groups.whatsappGroupJid],
@@ -438,6 +462,7 @@ export class WhatsAppManager {
             ...(group.subject !== undefined ? { name: group.subject } : {}),
             ...(group.desc !== undefined ? { description: group.desc } : {}),
             ...(group.linkedParent !== undefined ? { communityParentJid: group.linkedParent } : {}),
+            ...(isAdmin !== undefined ? { isAdmin } : {}),
             lastSyncedAt: syncedAt, updatedAt: syncedAt,
           },
         });
@@ -445,15 +470,21 @@ export class WhatsAppManager {
     });
   }
 
-  public async joinGroup(inviteCode: string): Promise<string> {
+  public async joinGroup(inviteCode: string, policy: JoinPolicy = DEFAULT_JOIN_POLICY): Promise<string> {
     const run = this.joinQueue.then(async () => {
       if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
-      if (burstJoinDenied(await joinsInWindow(this.accountId, JOIN_BURST.windowMinutes * 60_000))) throw new Error(`Join limit reached: at most ${JOIN_BURST.limit} joins per ${JOIN_BURST.windowMinutes} minutes. Try again later.`);
-      if (dailyJoinDenied(await joinsToday(this.accountId))) throw new Error(`Daily join limit reached: at most ${JOIN_DAILY_LIMIT} joins per day. Try again tomorrow.`);
-      // Random wait between joins is built in (see safety/limits.ts); the queue
-      // wait below is the only place joins are throttled.
-      const required = requiredJoinDelaySeconds(await lastJoinAt(this.accountId));
-      if (required > 0) await wait(required * 1_000);
+      if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
+      if (await joinsInWindow(this.accountId, policy.burst.windowMinutes * 60_000) >= policy.burst.limit) throw new Error(`Join limit reached: at most ${policy.burst.limit} joins per ${policy.burst.windowMinutes} minutes. Try again later.`);
+      if (await joinsToday(this.accountId) >= policy.dailyCap) throw new Error(`Daily join limit reached: at most ${policy.dailyCap} joins per day. Try again tomorrow.`);
+      // Random wait between joins is built into the policy; the queue wait
+      // below is the only place joins are throttled.
+      const last = await lastJoinAt(this.accountId);
+      if (last) {
+        const target = policy.gapSeconds.min + Math.random() * (policy.gapSeconds.max - policy.gapSeconds.min);
+        const elapsed = (Date.now() - Date.parse(last)) / 1_000;
+        const required = Math.max(0, Math.round(target - elapsed));
+        if (required > 0) await wait(required * 1_000);
+      }
       const groupJid = await this.socket.groupAcceptInvite(inviteCode);
       if (!groupJid) throw new Error('WhatsApp did not confirm that the group was joined.');
       try {
