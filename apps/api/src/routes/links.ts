@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AccountService } from '../accounts/service.js';
+import { policyFor } from '../onboarding/policy.js';
 import { accountIdFrom } from './accounts.js';
 
 const linkStatus = z.enum(['NEW', 'VIEWED', 'USED', 'ARCHIVED']);
@@ -52,9 +53,14 @@ export function linkRoutes(accounts: AccountService) {
       if (!id.success) return reply.code(400).send({ message: 'Invalid link ID.' });
       const link = await account.scanner.getLink(id.data);
       if (!link) return reply.code(404).send({ message: 'Link not found.' });
+      const onboarding = account.onboarding ? await account.onboarding.snapshot() : null;
+      if (onboarding?.pausedReason) return reply.code(400).send({ message: 'Onboarding is paused for this account. Resume it before joining.' });
       let groupJid: string;
       try {
-        groupJid = await account.whatsapp.joinGroup(link.inviteCode);
+        groupJid = await account.whatsapp.joinGroup(
+          link.inviteCode,
+          onboarding ? policyFor(onboarding.stage, false) : undefined,
+        );
       } catch (error) {
         return reply.code(400).send({ message: error instanceof Error ? error.message : 'Could not join this group.' });
       }

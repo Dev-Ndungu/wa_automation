@@ -11,7 +11,7 @@ import type { WASocket } from '@whiskeysockets/baileys';
 import type { GroupStatusContent } from '../whatsapp/group-status.js';
 import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, drawCampaignWarmupSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawSendGapSeconds, drawStatusGroupCooldownMs, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, millisecondsUntilSendWindowOpens, recordSend, SEND_DAILY_LIMIT, SEND_GAP, sendsToday, STATUS_GROUP_COOLDOWN } from '../safety/limits.js';
 import { canDeliverTarget, cooldownWarnings, type CampaignSchedule, validateExplicitTargets, validateSchedule } from './policy.js';
-import { lastGroupSend, recordGroupSend } from './group-activity.js';
+import { lastGroupSend, recordGroupSend, reserveGroupSend } from './group-activity.js';
 
 const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
@@ -715,13 +715,23 @@ export class CampaignService {
   }
 
   /** Apply a validated plan to one campaign row (a shard when distributed). */
-  public async updateFromPlan(id: string, plan: CampaignPlan, groupJids: string[], sourceAccountId?: string) {
+  public async updateFromPlan(id: string, plan: CampaignPlan, groupJids: string[], sourceAccountId?: string, uncoveredJids: string[] = []) {
     const campaign = await this.requireStatus(id, ['DRAFT', 'QUEUED', 'RUNNING', 'PAUSED', 'COMPLETED', 'STOPPED']);
     if (plan.deliveryMode !== campaign.deliveryMode) {
       throw new Error('A campaign cannot change its delivery mode; create a new campaign instead.');
     }
     const sourceOwner = sourceAccountId ?? campaign.sourceAccountId ?? this.accountId;
-    const { byJid } = await this.selectTargets(groupJids);
+    const { byJid } = groupJids.length > 0
+      ? await this.selectTargets(groupJids)
+      : { byJid: new Map<string, { name: string }>() };
+    const uncovered = [...new Set(uncoveredJids)];
+    const uncoveredNames = new Map<string, string>();
+    if (uncovered.length > 0) {
+      const known = await db.select({ jid: groups.whatsappGroupJid, name: groups.name }).from(groups)
+        .where(inArray(groups.whatsappGroupJid, uncovered));
+      for (const row of known) if (!uncoveredNames.has(row.jid)) uncoveredNames.set(row.jid, row.name);
+    }
+    const nameFor = (jid: string) => byJid.get(jid)?.name ?? uncoveredNames.get(jid) ?? jid;
 
     const scheduleConfig = JSON.stringify(plan.schedule);
     const scheduleChanged = campaign.scheduleConfig !== scheduleConfig;
@@ -741,12 +751,29 @@ export class CampaignService {
       // sending. New choices join the remaining queue; removed unsent rows are
       // cancelled so they cannot be delivered after the edit.
       const existingTargets = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, id)).orderBy(asc(campaignTargets.position));
-      const selected = new Set(groupJids);
+      const covered = new Set(groupJids);
+      const uncoveredSet = new Set(uncovered);
+      const selected = new Set([...covered, ...uncoveredSet]);
       for (const target of existingTargets) {
-        if (!selected.has(target.groupJid) && (target.status === 'QUEUED' || target.status === 'WAITING')) {
-          await db.update(campaignTargets).set({ status: 'CANCELLED', errorMessage: 'Removed during a live campaign edit.' }).where(eq(campaignTargets.id, target.id));
-        } else if (selected.has(target.groupJid)) {
-          await db.update(campaignTargets).set({ groupName: byJid.get(target.groupJid)!.name }).where(eq(campaignTargets.id, target.id));
+        const name = nameFor(target.groupJid);
+        if (!selected.has(target.groupJid)) {
+          if (target.status === 'QUEUED' || target.status === 'WAITING' || target.status === 'UNCOVERED') {
+            await db.update(campaignTargets).set({ status: 'CANCELLED', errorMessage: 'Removed during a live campaign edit.' }).where(eq(campaignTargets.id, target.id));
+          }
+          continue;
+        }
+        if (!covered.has(target.groupJid) && target.status !== 'UNCOVERED') {
+          // The group lost its member account on this shard: it waits, never sends.
+          await db.update(campaignTargets).set({
+            status: 'UNCOVERED', scheduledAt: null, sentAt: null, attemptCount: 0, groupName: name,
+            errorMessage: 'Waiting for an account that is a member of this group.',
+          }).where(eq(campaignTargets.id, target.id));
+        } else if (covered.has(target.groupJid) && target.status === 'UNCOVERED') {
+          await db.update(campaignTargets).set({
+            status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, attemptCount: 0, groupName: name, errorMessage: null,
+          }).where(eq(campaignTargets.id, target.id));
+        } else if (target.groupName !== name) {
+          await db.update(campaignTargets).set({ groupName: name }).where(eq(campaignTargets.id, target.id));
         }
       }
       const known = new Set(existingTargets.map((target) => target.groupJid));
@@ -757,13 +784,42 @@ export class CampaignService {
         await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, errorMessage: null, attemptCount: 0 });
         position += 1;
       }
+      for (const jid of uncovered) {
+        if (known.has(jid)) continue;
+        await db.insert(campaignTargets).values({
+          id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameFor(jid), position,
+          status: 'UNCOVERED', scheduledAt: null, sentAt: null,
+          errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
+        });
+        position += 1;
+      }
       this.wakeWorker(id);
       this.runWorker(id);
     } else {
-      await db.delete(campaignTargets).where(eq(campaignTargets.campaignId, id));
-      for (const [position, jid] of groupJids.entries()) {
+      // Paused/stopped/completed rows keep their delivery history. Only the
+      // still-pending rows are replaced by the new plan.
+      await db.delete(campaignTargets).where(and(
+        eq(campaignTargets.campaignId, id),
+        inArray(campaignTargets.status, ['QUEUED', 'WAITING', 'UNCOVERED', 'CANCELLED', 'FAILED']),
+      ));
+      const retained = await db.select({ groupJid: campaignTargets.groupJid, position: campaignTargets.position })
+        .from(campaignTargets).where(eq(campaignTargets.campaignId, id));
+      const kept = new Set(retained.map((row) => row.groupJid));
+      let position = retained.reduce((max, row) => Math.max(max, row.position), -1) + 1;
+      for (const jid of groupJids) {
+        if (kept.has(jid)) continue;
         const group = byJid.get(jid)!;
         await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
+        position += 1;
+      }
+      for (const jid of uncovered) {
+        if (kept.has(jid)) continue;
+        await db.insert(campaignTargets).values({
+          id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameFor(jid), position,
+          status: 'UNCOVERED', scheduledAt: null, sentAt: null,
+          errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
+        });
+        position += 1;
       }
     }
     return this.get(id);
@@ -893,6 +949,14 @@ export class CampaignService {
     const existing = await db.select({ id: campaignTargets.id, groupJid: campaignTargets.groupJid, status: campaignTargets.status, position: campaignTargets.position })
       .from(campaignTargets).where(eq(campaignTargets.campaignId, campaignId));
     const known = new Set(existing.map((target) => target.groupJid));
+    // A distribution targets a group once. Groups assigned to another shard
+    // are not "missing" here and must never be re-added to this shard.
+    if (campaign.distributionId) {
+      const distributed = await db.select({ groupJid: campaignTargets.groupJid }).from(campaignTargets)
+        .innerJoin(campaigns, eq(campaignTargets.campaignId, campaigns.id))
+        .where(eq(campaigns.distributionId, campaign.distributionId));
+      for (const target of distributed) known.add(target.groupJid);
+    }
     const live = new Set(liveJids);
     const missingJids = liveJids.filter((jid) => !known.has(jid));
     if (missingJids.length > 0) {
@@ -1102,8 +1166,12 @@ export class CampaignService {
         await this.pauseForDailyBudget(id);
         return;
       }
-      await db.update(campaignTargets).set({ status: 'SENDING', attemptCount: target.attemptCount + 1, errorMessage: null })
-        .where(and(eq(campaignTargets.id, target.id), ne(campaignTargets.status, 'SENT')));
+      // Claim only a still-pending row: a rebalance may have moved or removed
+      // it since it was selected, and claiming it then sending would duplicate.
+      const claimed = await db.update(campaignTargets).set({ status: 'SENDING', attemptCount: target.attemptCount + 1, errorMessage: null })
+        .where(and(eq(campaignTargets.id, target.id), inArray(campaignTargets.status, ['QUEUED', 'WAITING'])))
+        .returning({ id: campaignTargets.id });
+      if (claimed.length === 0) continue;
       // Consume the warm-up set by start()/runNow() once per worker pass, in
       // chunks so stop/pause/delete can wake the loop early.
       const warmupSeconds = this.pendingWarmups.get(id);
@@ -1129,6 +1197,24 @@ export class CampaignService {
       if (this.whatsapp.getStatus().state !== 'CONNECTED') {
         await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: null }).where(eq(campaignTargets.id, target.id));
         return;
+      }
+      // Two accounts can read the same empty cooldown row between checks. The
+      // reservation is a single conditional upsert so only one of them wins;
+      // the loser parks instead of sending a near-duplicate.
+      const reservationAt = now();
+      const statusReserved = statusMode
+        ? await reserveGroupSend(target.groupJid, 'STATUS', reservationAt, STATUS_GROUP_COOLDOWN.minHours * 3_600_000)
+        : true;
+      const messageReserved = !statusMode || fallbackMessage
+        ? await reserveGroupSend(target.groupJid, 'MESSAGE', reservationAt, GROUP_COOLDOWN.minHours * 3_600_000)
+        : true;
+      if (!statusReserved || !messageReserved) {
+        await db.update(campaignTargets).set({
+          status: 'WAITING',
+          scheduledAt: new Date(Date.now() + (statusMode ? drawStatusGroupCooldownMs() : drawGroupCooldownMs())).toISOString(),
+          errorMessage: null,
+        }).where(eq(campaignTargets.id, target.id));
+        continue;
       }
       // Hoisted so the catch below can use it if loading the sources throws.
       let sources: Array<{ id: string; payload: string }> = [];

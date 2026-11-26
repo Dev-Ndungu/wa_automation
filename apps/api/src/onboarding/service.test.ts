@@ -11,7 +11,7 @@ import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import { discoveredLinks, groupInviteLinks, groups, onboardingDaily, whatsappAccounts } from '../db/schema.js';
+import { discoveredLinks, groupInviteLinks, groups, joinQueue, onboardingDaily, whatsappAccounts } from '../db/schema.js';
 import type { JoinQueueService } from '../joins/service.js';
 import type { JoinPolicy } from './policy.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
@@ -30,12 +30,17 @@ function whatsappStub(state: 'CONNECTED' | 'DISCONNECTED' = 'CONNECTED', error: 
   } as unknown as WhatsAppManager;
 }
 
-function joinsStub(): { seeded: SeededLink[][]; processed: Array<{ policy: JoinPolicy; blocks: unknown }>; service: JoinQueueService } {
+function joinsStub(pendingOnboarding = false): {
+  seeded: SeededLink[][];
+  processed: Array<{ policy: JoinPolicy; blocks: unknown }>;
+  service: JoinQueueService;
+} {
   const seeded: SeededLink[][] = [];
   const processed: Array<{ policy: JoinPolicy; blocks: unknown }> = [];
   const service = {
     enqueueOnboarding: async (links: SeededLink[]) => { seeded.push(links); return links.length; },
     processNextDue: async (policy: JoinPolicy, blocks: unknown) => { processed.push({ policy, blocks }); },
+    hasPendingOnboarding: async () => pendingOnboarding,
     list: async () => ({ estimatedNextJoinAt: null }),
     stop: () => {},
   } as unknown as JoinQueueService;
@@ -56,6 +61,13 @@ async function addGroup(accountId: string, jid: string, isAdmin = false): Promis
     isTarget: false, isScannerEnabled: true, isExcluded: false, isAdmin,
     lastCampaignSentAt: null, lastStatusSentAt: null, communityParentJid: null,
     lastSyncedAt: null, joinedAt: null, createdAt: timestamp, updatedAt: timestamp,
+  });
+}
+
+async function addQueuedLink(accountId: string, inviteUrl: string, inviteCode: string): Promise<void> {
+  await db.insert(joinQueue).values({
+    id: randomUUID(), accountId, inviteUrl, inviteCode, status: 'QUEUED', source: 'ONBOARDING',
+    groupJid: null, errorMessage: null, position: 0, createdAt: timestamp, joinedAt: null, failedAt: null,
   });
 }
 
@@ -146,6 +158,48 @@ test('stages advance after clean days and parity ends catch-up', async () => {
   await service.sweep();
   const [steady] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, 'fresh'));
   assert.equal(steady.onboardingState, 'STEADY');
+});
+
+test('an account with every link already queued still drives the queue', async () => {
+  await db.insert(whatsappAccounts).values({
+    id: 'queued', name: 'Queued', phone: null,
+    onboardingState: 'FRESH', onboardingStartedAt: timestamp, onboardingStageChangedAt: timestamp,
+    referenceAccountId: 'main', createdAt: timestamp, updatedAt: timestamp,
+  }).onConflictDoNothing();
+  await addQueuedLink('queued', 'https://chat.whatsapp.com/ADMIN1', 'ADMIN1');
+  await addQueuedLink('queued', 'https://chat.whatsapp.com/DISC1', 'DISC1');
+  const { seeded, processed, service: joins } = joinsStub(true);
+  const whatsapp = whatsappStub('CONNECTED');
+  const service = new OnboardingService('queued', whatsapp, joins, loggerStub, {
+    reference: { accountId: 'main', fetchLink: (jid) => whatsapp.getGroupInviteLink!(jid) },
+    now: () => fixedNow,
+    rng: () => 0.5,
+  });
+  await service.sweep();
+  // The pool is empty because both links are already queued; the queue must
+  // still be processed or the account stalls after one join.
+  assert.equal(seeded.length, 0);
+  assert.equal(processed.length, 1);
+});
+
+test('catch-up continues while onboarding joins are queued', async () => {
+  await db.insert(whatsappAccounts).values({
+    id: 'catchup-queued', name: 'Catch-up queued', phone: null,
+    onboardingState: 'CATCH_UP', onboardingStartedAt: timestamp, onboardingStageChangedAt: timestamp,
+    referenceAccountId: 'main', createdAt: timestamp, updatedAt: timestamp,
+  }).onConflictDoNothing();
+  await addQueuedLink('catchup-queued', 'https://chat.whatsapp.com/ADMIN1', 'ADMIN1');
+  await addQueuedLink('catchup-queued', 'https://chat.whatsapp.com/DISC1', 'DISC1');
+  const { processed, service: joins } = joinsStub(true);
+  const service = new OnboardingService('catchup-queued', whatsappStub('CONNECTED'), joins, loggerStub, {
+    reference: { accountId: 'main', fetchLink: (jid) => whatsappStub().getGroupInviteLink!(jid) },
+    now: () => fixedNow,
+    rng: () => 0.5,
+  });
+  await service.sweep();
+  const [row] = await db.select().from(whatsappAccounts).where(eq(whatsappAccounts.id, 'catchup-queued'));
+  assert.equal(row.onboardingState, 'CATCH_UP', 'queued links are not finished catch-up');
+  assert.equal(processed.length, 1);
 });
 
 test('the snapshot reports stage, coverage and the daily cap', async () => {

@@ -16,6 +16,7 @@ import { config } from '../config.js';
 import { ScannerService } from '../scanner/service.js';
 import { drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, JOIN_PACING, joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilJoinWindowOpens, recordJoin, RECONNECT_BACKOFF_TIERS } from '../safety/limits.js';
 import type { JoinPolicy } from '../onboarding/policy.js';
+import { insideQuietBlocks, millisecondsUntilQuietBlockEnds, type QuietBlock } from '../joins/service.js';
 
 export type WhatsAppStatus = {
   state: 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED' | 'LOGGED_OUT';
@@ -470,7 +471,7 @@ export class WhatsAppManager {
     });
   }
 
-  public async joinGroup(inviteCode: string, policy: JoinPolicy = DEFAULT_JOIN_POLICY): Promise<string> {
+  public async joinGroup(inviteCode: string, policy: JoinPolicy = DEFAULT_JOIN_POLICY, quietBlocks: QuietBlock[] = []): Promise<string> {
     const run = this.joinQueue.then(async () => {
       if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
       if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
@@ -484,6 +485,11 @@ export class WhatsAppManager {
         const elapsed = (Date.now() - Date.parse(last)) / 1_000;
         const required = Math.max(0, Math.round(target - elapsed));
         if (required > 0) await wait(required * 1_000);
+      }
+      // A wait may have carried the join into a drawn quiet block. Hold the
+      // invite until the block ends rather than joining inside it.
+      while (insideQuietBlocks(quietBlocks)) {
+        await wait(Math.max(1_000, Math.min(millisecondsUntilQuietBlockEnds(quietBlocks), 3_600_000)));
       }
       const groupJid = await this.socket.groupAcceptInvite(inviteCode);
       if (!groupJid) throw new Error('WhatsApp did not confirm that the group was joined.');

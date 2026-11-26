@@ -301,6 +301,225 @@ test('a disconnected status shard auto-starts when its account connects', async 
   await accounts.campaignAction(ownerShard.id, 'stop');
 });
 
+test('editing a split campaign never requeues a delivered group', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  for (const jid of ['edit-one@g.us', 'edit-two@g.us', 'edit-three@g.us', 'edit-four@g.us', 'edit-five@g.us']) {
+    await addGroup('main', jid);
+    await addGroup(SECOND_ACCOUNT_ID, jid);
+  }
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Edit split', label: 'Edit split' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Edit split', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['edit-one@g.us', 'edit-two@g.us', 'edit-three@g.us', 'edit-four@g.us'],
+    schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, ['edit-one@g.us', 'edit-three@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, ['edit-two@g.us', 'edit-four@g.us'], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, mainShard.id));
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, secondShard.id));
+  await db.update(campaignTargets).set({ status: 'SENT', sentAt: timestamp })
+    .where(and(eq(campaignTargets.campaignId, secondShard.id), eq(campaignTargets.groupJid, 'edit-two@g.us')));
+  await db.update(campaignTargets).set({ status: 'SENT', sentAt: timestamp })
+    .where(and(eq(campaignTargets.campaignId, secondShard.id), eq(campaignTargets.groupJid, 'edit-four@g.us')));
+  await db.update(groups).set({ lastCampaignSentAt: timestamp });
+  await db.update(campaigns).set({ startedAt: timestamp }).where(eq(campaigns.id, mainShard.id));
+
+  await accounts.updateCampaign(mainShard.id, {
+    name: 'Edit split', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['edit-two@g.us', 'edit-three@g.us', 'edit-four@g.us', 'edit-five@g.us'],
+    schedule: { type: 'ONCE' },
+  });
+
+  const shards = await db.select().from(campaigns).where(eq(campaigns.distributionId, distributionId));
+  const targetRows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, mainShard.id));
+  const secondRows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, secondShard.id));
+  const delivered = [...targetRows, ...secondRows].filter((target) => target.groupJid === 'edit-two@g.us' || target.groupJid === 'edit-four@g.us');
+  assert.deepEqual(delivered.map((target) => target.status).sort(), ['SENT', 'SENT'], 'delivered groups are never requeued');
+  assert.equal(targetRows.some((target) => target.groupJid === 'edit-two@g.us' || target.groupJid === 'edit-four@g.us'), false);
+  assert.equal(shards.length, 2);
+
+  await accounts.campaignAction(mainShard.id, 'stop');
+});
+
+test('editing stores and clears uncovered groups without stranding the campaign', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'uncov-u1@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Uncovered edit', label: 'Uncovered edit' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Uncovered edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['uncov-u1@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string };
+
+  await accounts.updateCampaign(created.id, {
+    name: 'Uncovered edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['uncov-u1@g.us', 'uncov-nobody@g.us'], schedule: { type: 'ONCE' },
+  });
+  let rows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, created.id));
+  assert.deepEqual(
+    rows.map((target) => [target.groupJid, target.status]).sort(),
+    [['uncov-nobody@g.us', 'UNCOVERED'], ['uncov-u1@g.us', 'QUEUED']],
+  );
+
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, created.id));
+  await db.update(groups).set({ lastCampaignSentAt: timestamp }).where(eq(groups.accountId, 'main'));
+  await accounts.updateCampaign(created.id, {
+    name: 'Uncovered edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['uncov-u1@g.us'], schedule: { type: 'ONCE' },
+  });
+  rows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, created.id));
+  assert.equal(rows.find((target) => target.groupJid === 'uncov-nobody@g.us')?.status, 'CANCELLED');
+
+  // Losing membership turns a queued target into UNCOVERED instead of sending.
+  await db.update(groups).set({ isExcluded: true }).where(and(eq(groups.accountId, 'main'), eq(groups.whatsappGroupJid, 'uncov-u1@g.us')));
+  await accounts.updateCampaign(created.id, {
+    name: 'Uncovered edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['uncov-u1@g.us'], schedule: { type: 'ONCE' },
+  });
+  rows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, created.id));
+  assert.equal(rows.find((target) => target.groupJid === 'uncov-u1@g.us')?.status, 'UNCOVERED');
+
+  await accounts.campaignAction(created.id, 'stop');
+});
+
+test('editing excludes a disabled account and starting skips its shard', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  for (const jid of ['elig-one@g.us', 'elig-two@g.us', 'act-one@g.us', 'act-two@g.us']) {
+    await addGroup('main', jid);
+    await addGroup(SECOND_ACCOUNT_ID, jid);
+  }
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Eligibility', label: 'Eligibility' });
+
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Eligibility edit', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['elig-one@g.us', 'elig-two@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, ['elig-one@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, ['elig-two@g.us'], { distributionId, sourceAccountId: 'main' });
+  await db.update(whatsappAccounts).set({ campaignEnabled: false }).where(eq(whatsappAccounts.id, SECOND_ACCOUNT_ID));
+
+  await accounts.updateCampaign(mainShard.id, {
+    name: 'Eligibility edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['elig-one@g.us', 'elig-two@g.us'], schedule: { type: 'ONCE' },
+  });
+  const shards = await db.select().from(campaigns).where(eq(campaigns.distributionId, distributionId));
+  assert.deepEqual(shards.map((shard) => shard.accountId), ['main'], 'the ineligible shard is removed');
+  assert.equal((await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, secondShard.id))).length, 0);
+
+  const actionPlan = await mainRuntime.campaigns.plan({
+    name: 'Eligibility action', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['act-one@g.us', 'act-two@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const actionDistribution = randomUUID();
+  const actionOwner = await mainRuntime.campaigns.createFromPlan(actionPlan, ['act-one@g.us'], { distributionId: actionDistribution, sourceAccountId: 'main' });
+  const actionSecond = await secondRuntime.campaigns.createFromPlan(actionPlan, ['act-two@g.us'], { distributionId: actionDistribution, sourceAccountId: 'main' });
+  await db.update(groups).set({ lastCampaignSentAt: timestamp }).where(eq(groups.accountId, 'main'));
+  await accounts.campaignAction(actionOwner.id, 'start');
+  const [ownerAfter] = await db.select().from(campaigns).where(eq(campaigns.id, actionOwner.id));
+  const [secondAfter] = await db.select().from(campaigns).where(eq(campaigns.id, actionSecond.id));
+  assert.equal(ownerAfter.status, 'RUNNING');
+  assert.equal(secondAfter.status, 'DRAFT', 'a disabled account shard is not started');
+  await accounts.campaignAction(actionOwner.id, 'stop');
+  await db.update(whatsappAccounts).set({ campaignEnabled: true }).where(eq(whatsappAccounts.id, SECOND_ACCOUNT_ID));
+});
+
+test('editing a paused campaign keeps its sent history', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'history-sent@g.us');
+  await addGroup('main', 'history-new@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'History', label: 'History' });
+  const created = await accounts.createCampaign('main', {
+    name: 'History', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['history-sent@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string };
+  await db.update(campaignTargets).set({ status: 'SENT', sentAt: timestamp }).where(eq(campaignTargets.campaignId, created.id));
+  await db.update(campaigns).set({ status: 'PAUSED' }).where(eq(campaigns.id, created.id));
+
+  await accounts.updateCampaign(created.id, {
+    name: 'History', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['history-sent@g.us', 'history-new@g.us'], schedule: { type: 'ONCE' },
+  });
+  const rows = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, created.id));
+  assert.equal(rows.find((target) => target.groupJid === 'history-sent@g.us')?.status, 'SENT');
+  assert.equal(rows.find((target) => target.groupJid === 'history-new@g.us')?.status, 'QUEUED');
+});
+
+test('editing a stopped distribution with an emptied shard does not throw', async () => {
+  const accounts = new AccountService(loggerStub);
+  await addGroup('main', 'stop-g1@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Stopped edit', label: 'Stopped edit' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Stopped edit', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['stop-g1@g.us'], schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const mainShard = await mainRuntime.campaigns.createFromPlan(plan, ['stop-g1@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, [], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'STOPPED' }).where(eq(campaigns.id, mainShard.id));
+  await db.update(campaigns).set({ status: 'STOPPED' }).where(eq(campaigns.id, secondShard.id));
+
+  await accounts.updateCampaign(mainShard.id, {
+    name: 'Stopped edit', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['stop-g1@g.us'], schedule: { type: 'ONCE' },
+  });
+  const [secondAfter] = await db.select().from(campaigns).where(eq(campaigns.id, secondShard.id));
+  assert.equal(secondAfter.status, 'STOPPED');
+});
+
+test('a single-account campaign becomes a distribution when another member connects', async () => {
+  const accounts = new AccountService(loggerStub);
+  const newcomerId = randomUUID();
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({
+    id: newcomerId, name: `Upgrade newcomer ${newcomerId}`, phone: null,
+    onboardingState: 'STEADY', createdAt: timestamp, updatedAt: timestamp,
+  });
+  await addGroup('main', 'upgrade-shared@g.us');
+  await addGroup(newcomerId, 'upgrade-shared@g.us');
+  await addGroup(newcomerId, 'upgrade-ghost@g.us');
+  await markConnected(accounts, 'main');
+
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Upgrade', label: 'Upgrade' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Upgrade to distribution', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['upgrade-shared@g.us', 'upgrade-ghost@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string; distributionId: string | null };
+  assert.equal(created.distributionId, null, 'only one account was eligible at creation');
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, created.id));
+
+  await db.update(groups).set({ lastCampaignSentAt: timestamp }).where(eq(groups.accountId, newcomerId));
+  await markConnected(accounts, newcomerId);
+  const result = await accounts.rebalanceCampaign(created.id);
+  assert.equal(result.uncoveredPromoted, 1);
+
+  const [row] = await db.select().from(campaigns).where(eq(campaigns.id, created.id));
+  assert.ok(row.distributionId, 'the campaign was upgraded to a distribution');
+  const shards = await db.select().from(campaigns).where(eq(campaigns.distributionId, row.distributionId));
+  assert.equal(shards.length, 2);
+  const newcomerShard = shards.find((shard) => shard.accountId === newcomerId)!;
+  const newcomerJids = (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, newcomerShard.id))).map((target) => target.jid);
+  assert.deepEqual(newcomerJids, ['upgrade-ghost@g.us']);
+
+  await accounts.campaignAction(created.id, 'stop');
+});
+
 test('previewCampaign reports participant group counts and uncovered gaps', async () => {
   const accounts = new AccountService(loggerStub);
   const thirdId = randomUUID();
@@ -321,6 +540,31 @@ test('previewCampaign reports participant group counts and uncovered gaps', asyn
     [['main', 1], [SECOND_ACCOUNT_ID, 1], [thirdId, 0]].sort(),
   );
   assert.deepEqual(preview.uncovered, ['preview-ghost@g.us']);
+});
+
+test('a joining-only account does not auto-start its status shard', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'autostart-disabled@g.us');
+  await addGroup(SECOND_ACCOUNT_ID, 'autostart-disabled@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Auto start disabled', label: 'Auto start disabled' });
+  const plan = await mainRuntime.campaigns.plan({
+    name: 'Auto start disabled', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['autostart-disabled@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = randomUUID();
+  const ownerShard = await mainRuntime.campaigns.createFromPlan(plan, ['autostart-disabled@g.us'], { distributionId, sourceAccountId: 'main' });
+  const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
+  const secondShard = await secondRuntime.campaigns.createFromPlan(plan, ['autostart-disabled@g.us'], { distributionId, sourceAccountId: 'main' });
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, ownerShard.id));
+  await db.update(whatsappAccounts).set({ campaignEnabled: false }).where(eq(whatsappAccounts.id, SECOND_ACCOUNT_ID));
+  await markConnected(accounts, SECOND_ACCOUNT_ID);
+  await (accounts as unknown as { onAccountConnected: (id: string) => Promise<void> }).onAccountConnected(SECOND_ACCOUNT_ID);
+  const [after] = await db.select().from(campaigns).where(eq(campaigns.id, secondShard.id));
+  assert.equal(after.status, 'DRAFT');
+  await db.update(whatsappAccounts).set({ campaignEnabled: true }).where(eq(whatsappAccounts.id, SECOND_ACCOUNT_ID));
+  await db.update(campaigns).set({ status: 'STOPPED' }).where(eq(campaigns.id, ownerShard.id));
 });
 
 test('creating an account starts onboarding at FRESH and references main', async () => {

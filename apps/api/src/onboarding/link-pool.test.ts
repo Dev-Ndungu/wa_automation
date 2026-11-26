@@ -88,6 +88,19 @@ test('admin link refresh caches fresh links and refetches stale ones', async () 
   assert.equal(row.inviteUrl, 'https://chat.whatsapp.com/NEW-1201');
 });
 
+test('never-cached admin groups are fetched before stale refreshes', async () => {
+  await db.delete(groupInviteLinks);
+  await addGroup('main', '1301@g.us', true);
+  await addLink('1201@g.us', 'https://chat.whatsapp.com/STALE1', new Date(Date.now() - 2 * 86_400_000).toISOString());
+  const fetched: string[] = [];
+  const count = await refreshAdminLinks('main', async (jid) => {
+    fetched.push(jid);
+    return `https://chat.whatsapp.com/ORDER-${jid.split('@')[0]}`;
+  }, new Date());
+  assert.equal(count, 2);
+  assert.deepEqual(fetched, ['1301@g.us', '1201@g.us']);
+});
+
 test('the daily fetch cap stops refreshing at 50', async () => {
   for (let index = 0; index < 50; index += 1) {
     await addLink(`extra-${index}@g.us`, `https://chat.whatsapp.com/EXTRA${index}`, new Date().toISOString());

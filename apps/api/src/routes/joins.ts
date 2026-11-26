@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { AccountService } from '../accounts/service.js';
+import { policyFor } from '../onboarding/policy.js';
 import { accountIdFrom } from './accounts.js';
 
 const enqueueSchema = z.object({
@@ -17,11 +18,21 @@ export function joinRoutes(accounts: AccountService) {
       const parsed = enqueueSchema.safeParse(request.body);
       if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? 'Invalid join queue request.' });
       try {
-        const joins = (await accounts.get(accountIdFrom(request))).joins;
-        const result = await joins.enqueue(parsed.data);
+        const runtime = await accounts.get(accountIdFrom(request));
+        const result = await runtime.joins.enqueue(parsed.data);
         // Kick the processor so a freshly pasted list starts joining promptly
-        // instead of waiting for the next minute tick.
-        void joins.processNextDue();
+        // instead of waiting for the next minute tick. An onboarding account
+        // uses its stage policy and today's quiet blocks; the pause is checked
+        // inside processNextDue.
+        if (runtime.onboarding) {
+          const snapshot = await runtime.onboarding.snapshot();
+          void runtime.joins.processNextDue(
+            policyFor(snapshot.stage, false),
+            snapshot.quietBlocks,
+          );
+        } else {
+          void runtime.joins.processNextDue();
+        }
         return result;
       } catch (error) {
         return reply.code(400).send({ message: error instanceof Error ? error.message : 'Could not queue the links.' });

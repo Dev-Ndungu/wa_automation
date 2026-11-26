@@ -91,9 +91,12 @@ export class OnboardingService {
     }
 
     const coverage = await this.coverage();
+    const pool = await this.pool();
+    const pendingOnboarding = await this.joins.hasPendingOnboarding();
     if (stage === 'CATCH_UP') {
-      const pool = await this.pool();
-      if (coverage.missing.length === 0 || pool.length === 0) {
+      // An empty pool can simply mean every remaining link is already queued;
+      // catch-up is only finished when nothing is left to join.
+      if (coverage.missing.length === 0 || (pool.length === 0 && !pendingOnboarding)) {
         await this.setState('STEADY');
         return;
       }
@@ -102,9 +105,9 @@ export class OnboardingService {
     const policy = policyFor(stage, this.accountId === 'main');
     if (await joinsToday(this.accountId) >= daily.target) return;
     if (insideQuietBlocks(daily.quietBlocks, this.now())) return;
-    const pool = await this.pool();
-    if (pool.length === 0) return;
-    await this.joins.enqueueOnboarding(pool.slice(0, 10));
+    if (pool.length > 0) await this.joins.enqueueOnboarding(pool.slice(0, 10));
+    // Always drive the queue: once the whole pool has been seeded the pool is
+    // empty, but the queued joins still need to be processed.
     await this.joins.processNextDue(policy, daily.quietBlocks);
   }
 

@@ -66,14 +66,20 @@ export class AccountService {
   }
 
   private async rebalanceRunningDistributions(): Promise<void> {
-    const rows = await db.selectDistinct({ distributionId: campaignTable.distributionId }).from(campaignTable)
-      .where(and(eq(campaignTable.status, 'RUNNING'), isNotNull(campaignTable.distributionId)));
+    // Include standalone campaigns: a campaign created while the only other
+    // account was still FRESH/offline must gain a distribution when that
+    // account becomes eligible.
+    const rows = await db.select({ id: campaignTable.id, distributionId: campaignTable.distributionId }).from(campaignTable)
+      .where(eq(campaignTable.status, 'RUNNING')).orderBy(asc(campaignTable.createdAt));
+    const seen = new Set<string>();
     for (const row of rows) {
-      if (!row.distributionId) continue;
+      const key = row.distributionId ?? row.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
       try {
-        await this.rebalanceDistribution(row.distributionId);
+        await this.rebalanceCampaign(row.id);
       } catch (error) {
-        this.logger.warn({ err: error, distributionId: row.distributionId }, 'Unable to rebalance a running distribution');
+        this.logger.warn({ err: error, campaignId: row.id }, 'Unable to rebalance a running campaign');
       }
     }
   }
@@ -87,6 +93,7 @@ export class AccountService {
     ));
     for (const shard of waiting) {
       if (!shard.distributionId) continue;
+      if (!(await this.campaignShardEligible(accountId, shard.sourceAccountId ?? shard.accountId))) continue;
       const [running] = await db.select({ id: campaignTable.id }).from(campaignTable)
         .where(and(eq(campaignTable.distributionId, shard.distributionId), eq(campaignTable.status, 'RUNNING'))).limit(1);
       if (!running) continue;
@@ -228,32 +235,63 @@ export class AccountService {
     return this.getCampaign(ownerShardId ?? firstShardId);
   }
 
-  /** Re-split an existing distribution and apply the plan to every shard. */
+  /** Re-split an existing campaign and apply the plan to every shard. */
   public async updateCampaign(id: string, input: CampaignInput) {
     const rows = await this.shardRowsFor(id);
-    if (rows.length === 1 && !rows[0].distributionId) {
-      const updated = await (await this.get(rows[0].accountId)).campaigns.update(id, input);
-      return { ...updated, editGroups: await this.editGroupsFor([rows[0].accountId]) };
-    }
-    const participants = rows.map((row) => row.accountId);
+    const distributionId = rows[0]?.distributionId ?? null;
     const sourceAccountId = await this.sourceAccountFor(input, rows[0].sourceAccountId ?? rows[0].accountId);
     const plan = await (await this.get(sourceAccountId)).campaigns.plan(input, sourceAccountId);
-    const memberships = await this.membershipsFor(participants, plan.groupJids);
-    const { assigned } = assignTargets(plan.groupJids, participants, memberships);
+
+    // Groups already delivered (or in flight) anywhere in the split are done:
+    // re-planning must never queue them again on another shard.
+    const delivered = distributionId
+      ? await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+          .innerJoin(campaignTable, eq(campaignTargets.campaignId, campaignTable.id))
+          .where(and(eq(campaignTable.distributionId, distributionId), inArray(campaignTargets.status, ['SENT', 'SENDING'])))
+      : await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+          .where(and(eq(campaignTargets.campaignId, id), inArray(campaignTargets.status, ['SENT', 'SENDING'])));
+    const deliveredJids = new Set(delivered.map((row) => row.jid));
+    const remainingJids = plan.groupJids.filter((jid) => !deliveredJids.has(jid));
+
+    // A shard whose account was paused, disabled or sent back to FRESH is not
+    // a participant any more; its pending work moves to eligible members.
+    let participants: string[];
+    if (distributionId) {
+      const eligible = await this.eligibleParticipantIds(sourceAccountId);
+      participants = rows.map((row) => row.accountId)
+        .filter((accountId) => accountId === sourceAccountId || eligible.includes(accountId));
+    } else {
+      // A standalone campaign has one shard; it may send content owned by
+      // another account, so assignment follows the shard's membership.
+      participants = [rows[0].accountId];
+    }
+    const memberships = await this.membershipsFor(participants, remainingJids);
+    const { assigned, uncovered } = assignTargets(remainingJids, participants, memberships);
+    const uncoveredHostId = participants.includes(sourceAccountId) ? sourceAccountId : rows[0].accountId;
+
     let firstShardId: string | null = null;
     let sourceShardId: string | null = null;
     for (const row of rows) {
       const targetJids = assigned.get(row.accountId) ?? [];
+      const uncoveredJids = row.accountId === uncoveredHostId ? uncovered : [];
       const service = (await this.get(row.accountId)).campaigns;
-      if (targetJids.length > 0) {
-        await service.updateFromPlan(row.id, plan, targetJids, sourceAccountId);
-        if (row.accountId === sourceAccountId) sourceShardId = row.id;
-        firstShardId ??= row.id;
-      } else if (row.status === 'DRAFT' || row.status === 'QUEUED') {
-        await service.delete(row.id);
-      } else {
-        await service.stop(row.id);
+      if (targetJids.length === 0 && uncoveredJids.length === 0) {
+        // Never delete the shard that carries the card and its uncovered rows.
+        if (row.accountId === uncoveredHostId) {
+          await service.updateFromPlan(row.id, plan, [], sourceAccountId, uncoveredJids);
+          sourceShardId ??= row.accountId === sourceAccountId ? row.id : null;
+          firstShardId ??= row.id;
+        } else if (row.status === 'DRAFT' || row.status === 'QUEUED') {
+          await service.delete(row.id);
+        } else if (row.status === 'RUNNING' || row.status === 'PAUSED') {
+          await service.stop(row.id);
+        }
+        // STOPPED/COMPLETED/FAILED shards are left for the operator.
+        continue;
       }
+      await service.updateFromPlan(row.id, plan, targetJids, sourceAccountId, uncoveredJids);
+      if (row.accountId === sourceAccountId) sourceShardId = row.id;
+      firstShardId ??= row.id;
     }
     if (!firstShardId) throw new Error('No linked account is a member of the selected groups.');
     return this.getCampaign(sourceShardId ?? firstShardId);
@@ -264,13 +302,17 @@ export class AccountService {
     const rows = await this.shardRowsFor(id);
     for (const row of rows) {
       const service = (await this.get(row.accountId)).campaigns;
+      const ownerId = row.sourceAccountId ?? row.accountId;
       try {
         if (action === 'delete') await service.delete(row.id);
-        else if (action === 'start' && ['DRAFT', 'QUEUED', 'PAUSED'].includes(row.status)) await service.start(row.id);
-        else if (action === 'run-now') await service.runNow(row.id);
-        else if (action === 'pause' && row.status === 'RUNNING') await service.pause(row.id);
-        else if (action === 'resume' && row.status === 'PAUSED') await service.resume(row.id);
-        else if (action === 'stop' && ACTIVE_CAMPAIGN_STATUSES.includes(row.status)) await service.stop(row.id);
+        else if (action === 'start' && ['DRAFT', 'QUEUED', 'PAUSED'].includes(row.status)) {
+          if (await this.campaignShardEligible(row.accountId, ownerId)) await service.start(row.id);
+        } else if (action === 'run-now') {
+          if (await this.campaignShardEligible(row.accountId, ownerId)) await service.runNow(row.id);
+        } else if (action === 'pause' && row.status === 'RUNNING') await service.pause(row.id);
+        else if (action === 'resume' && row.status === 'PAUSED') {
+          if (await this.campaignShardEligible(row.accountId, ownerId)) await service.resume(row.id);
+        } else if (action === 'stop' && ACTIVE_CAMPAIGN_STATUSES.includes(row.status)) await service.stop(row.id);
       } catch (error) {
         if (rows.length === 1) throw error;
         this.logger.warn({ err: error, campaignId: row.id, action }, 'A distributed campaign shard action failed');
@@ -289,14 +331,35 @@ export class AccountService {
     return { stopped };
   }
 
-  /** Owner plus every healthy, campaign-enabled account past the FRESH warm-up. */
+  /** The owner is always allowed; other shards must be healthy and enabled. */
+  private async campaignShardEligible(accountId: string, ownerId: string): Promise<boolean> {
+    if (accountId === ownerId) return true;
+    const [account] = await db.select({
+      campaignEnabled: whatsappAccounts.campaignEnabled,
+      onboardingPausedReason: whatsappAccounts.onboardingPausedReason,
+      onboardingState: whatsappAccounts.onboardingState,
+    }).from(whatsappAccounts).where(eq(whatsappAccounts.id, accountId)).limit(1);
+    return Boolean(account && account.campaignEnabled && !account.onboardingPausedReason
+      && ELIGIBLE_ONBOARDING_STATES.includes(account.onboardingState));
+  }
+
   // ---- Rebalance ----------------------------------------------------------
 
   /** Rebalance a campaign card (or any shard id) through its distribution. */
   public async rebalanceCampaign(id: string): Promise<RebalanceResult & { campaignId: string }> {
     const rows = await this.shardRowsFor(id);
-    const distributionId = rows[0]?.distributionId ?? null;
-    if (!distributionId) return { moved: 0, uncoveredPromoted: 0, campaignId: id };
+    let distributionId = rows[0]?.distributionId ?? null;
+    if (!distributionId) {
+      const row = rows[0];
+      if (!row || row.status !== 'RUNNING') return { moved: 0, uncoveredPromoted: 0, campaignId: id };
+      const ownerId = row.sourceAccountId ?? row.accountId;
+      const eligible = await this.eligibleParticipantIds(ownerId);
+      if (eligible.length <= 1) return { moved: 0, uncoveredPromoted: 0, campaignId: id };
+      // Promote the standalone campaign into a distribution so the other
+      // eligible accounts can cover its uncovered/pending groups.
+      distributionId = randomUUID();
+      await db.update(campaignTable).set({ distributionId, sourceAccountId: ownerId }).where(eq(campaignTable.id, row.id));
+    }
     const result = await this.rebalanceDistribution(distributionId);
     const after = await db.select({ id: campaignTable.id, accountId: campaignTable.accountId, sourceAccountId: campaignTable.sourceAccountId })
       .from(campaignTable).where(eq(campaignTable.distributionId, distributionId));
@@ -414,12 +477,26 @@ export class AccountService {
       const [conflict] = await db.select({ id: campaignTargets.id }).from(campaignTargets)
         .where(and(eq(campaignTargets.campaignId, destinationId), eq(campaignTargets.groupJid, target.groupJid))).limit(1);
       if (conflict) continue;
-      await db.insert(campaignTargets).values({
-        id: randomUUID(), campaignId: destinationId, groupJid: target.groupJid, groupName: target.groupName,
-        position: target.position, status: target.status, scheduledAt: target.scheduledAt, sentAt: null,
-        errorMessage: target.errorMessage, attemptCount: target.attemptCount,
+      // Insert and remove in one transaction, and only if the source row is
+      // still pending. If a worker claimed it SENDING in the meantime, the
+      // destination copy is removed and the send stays on its original shard.
+      const movedOk = await db.transaction(async (tx) => {
+        const inserted = await tx.insert(campaignTargets).values({
+          id: randomUUID(), campaignId: destinationId, groupJid: target.groupJid, groupName: target.groupName,
+          position: target.position, status: target.status, scheduledAt: target.scheduledAt, sentAt: null,
+          errorMessage: target.errorMessage, attemptCount: target.attemptCount,
+        }).onConflictDoNothing().returning({ id: campaignTargets.id });
+        if (inserted.length === 0) return false;
+        const deleted = await tx.delete(campaignTargets)
+          .where(and(eq(campaignTargets.id, target.id), inArray(campaignTargets.status, ['QUEUED', 'WAITING'])))
+          .returning({ id: campaignTargets.id });
+        if (deleted.length === 0) {
+          await tx.delete(campaignTargets).where(eq(campaignTargets.id, inserted[0].id));
+          return false;
+        }
+        return true;
       });
-      await db.delete(campaignTargets).where(eq(campaignTargets.id, target.id));
+      if (!movedOk) continue;
       loads.set(sourceAccountId, Math.max(0, sourceLoad - 1));
       loads.set(accountId, (loads.get(accountId) ?? 0) + 1);
       moved += 1;

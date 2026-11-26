@@ -1030,6 +1030,33 @@ test('only the owner shard reconciles targetAllGroups for a distribution', async
   assert.deepEqual(await jidsFor(secondShard.id), ['reconcile-shared@g.us'], 'a non-owner shard never reconciles its own groups');
 });
 
+test('the owner reconcile does not duplicate a group assigned to another shard', async () => {
+  const secondAccountId = `reconcile-duplicate-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: secondAccountId, name: `Reconcile duplicate ${secondAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  await insertGroup('reconcile-shared-owner@g.us', 'Shared owner');
+  await insertGroup('reconcile-shared-owner@g.us', 'Shared owner', undefined, secondAccountId);
+  await insertGroup('reconcile-owner-newer@g.us', 'Owner newer');
+
+  const captured = await service.captureManualSource({ text: 'Reconcile duplicate', label: 'Reconcile duplicate' });
+  const plan = await service.plan({
+    name: 'Reconcile duplicate', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['reconcile-shared-owner@g.us', 'reconcile-owner-newer@g.us'],
+    deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = `reconcile-duplicate-dist-${randomUUID()}`;
+  const ownerShard = await service.createFromPlan(plan, ['reconcile-owner-newer@g.us'], { distributionId, sourceAccountId: 'main' });
+  const second = new CampaignService(whatsappStub, loggerStub, secondAccountId);
+  await second.createFromPlan(plan, ['reconcile-shared-owner@g.us'], { distributionId, sourceAccountId: 'main' });
+
+  type Reconcile = (id: string, live: string[]) => Promise<void>;
+  const reconcile = (service as unknown as { reconcileAllGroupTargets: Reconcile }).reconcileAllGroupTargets.bind(service);
+  await reconcile(ownerShard.id, ['reconcile-shared-owner@g.us', 'reconcile-owner-newer@g.us']);
+  const ownerJids = (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, ownerShard.id))).map((row) => row.jid).sort();
+  assert.deepEqual(ownerJids, ['reconcile-owner-newer@g.us']);
+});
+
 test('a group joined on a non-owner account is not auto-added to a distribution', async () => {
   const secondAccountId = `auto-add-second-${randomUUID()}`;
   const timestamp = new Date().toISOString();

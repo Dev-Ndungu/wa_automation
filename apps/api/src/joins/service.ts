@@ -2,7 +2,7 @@ import { and, asc, eq, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { db } from '../db/client.js';
-import { joinQueue } from '../db/schema.js';
+import { groupInviteLinks, joinQueue, whatsappAccounts } from '../db/schema.js';
 import { deduplicateInviteLinks, extractInviteLinks } from '../scanner/extract.js';
 import { joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilDailyBudgetResets, millisecondsUntilJoinWindowOpens } from '../safety/limits.js';
 import { policyFor, type JoinPolicy } from '../onboarding/policy.js';
@@ -126,6 +126,14 @@ export class JoinQueueService {
     return added;
   }
 
+  /** True when an auto-join is queued but not yet joined — the pool may be empty. */
+  public async hasPendingOnboarding(): Promise<boolean> {
+    const [row] = await db.select({ id: joinQueue.id }).from(joinQueue)
+      .where(and(eq(joinQueue.accountId, this.accountId), eq(joinQueue.status, 'QUEUED'), eq(joinQueue.source, 'ONBOARDING')))
+      .limit(1);
+    return Boolean(row);
+  }
+
   public async list(policy: JoinPolicy = policyFor('STEADY', true)) {
     const items = await db.select().from(joinQueue)
       .where(eq(joinQueue.accountId, this.accountId))
@@ -162,6 +170,11 @@ export class JoinQueueService {
     quietBlocks: QuietBlock[] = [],
   ): Promise<void> {
     if (this.processing) return;
+    // The operator pause must cover every path, including a manual queue kick
+    // from the dashboard, not only the onboarding timer.
+    const [account] = await db.select({ paused: whatsappAccounts.onboardingPausedReason }).from(whatsappAccounts)
+      .where(eq(whatsappAccounts.id, this.accountId)).limit(1);
+    if (account?.paused) return;
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
     if (millisecondsUntilJoinWindowOpens() > 0) return;
     if (insideQuietBlocks(quietBlocks)) return;
@@ -179,12 +192,24 @@ export class JoinQueueService {
 
     this.processing = true;
     try {
-      const groupJid = await this.whatsapp.joinGroup(next.inviteCode, policy);
+      // The gap has already been enforced above; asking joinGroup to wait
+      // again would double the effective pacing. Quiet blocks are still passed
+      // so a wait that crosses into one is parked before the invite is used.
+      const groupJid = await this.whatsapp.joinGroup(
+        next.inviteCode,
+        { ...policy, gapSeconds: { min: 0, max: 0 } },
+        quietBlocks,
+      );
       await db.update(joinQueue).set({ status: 'JOINED', groupJid, joinedAt: now(), errorMessage: null, failedAt: null })
         .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId)));
       this.logger.info({ accountId: this.accountId, inviteCode: next.inviteCode, groupJid }, 'Bulk join queue: group joined');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not join this group.';
+      // A revoked/expired invite must not be reused by every account for the
+      // rest of its 24h cache life; drop it so the pool fetches a fresh link.
+      if (this.isExpiredInviteError(message)) {
+        await db.delete(groupInviteLinks).where(eq(groupInviteLinks.inviteUrl, next.inviteUrl));
+      }
       if (this.isRetryableJoinError(message)) {
         this.logger.warn({ accountId: this.accountId, inviteCode: next.inviteCode, err: error }, 'Bulk join queue: join deferred');
       } else {
@@ -227,6 +252,10 @@ export class JoinQueueService {
   private isRetryableJoinError(message: string): boolean {
     return /not connected|limit reached|try again/i.test(message);
   }
+
+  private isExpiredInviteError(message: string): boolean {
+    return /item-not-found|gone|not-authorized|forbidden|expired|invalid|revoked|reset/i.test(message);
+  }
 }
 
 /** Minutes since midnight in the Africa/Nairobi send window. */
@@ -242,4 +271,12 @@ export function insideQuietBlocks(blocks: QuietBlock[], at = new Date()): boolea
   if (blocks.length === 0) return false;
   const minutes = eatMinutes(at);
   return blocks.some((block) => minutes >= block.startMinute && minutes < block.endMinute);
+}
+
+/** Milliseconds until the current quiet block ends (0 when outside one). */
+export function millisecondsUntilQuietBlockEnds(blocks: QuietBlock[], at = new Date()): number {
+  if (blocks.length === 0) return 0;
+  const minutes = eatMinutes(at);
+  const block = blocks.find((entry) => minutes >= entry.startMinute && minutes < entry.endMinute);
+  return block ? (block.endMinute - minutes) * 60_000 : 0;
 }

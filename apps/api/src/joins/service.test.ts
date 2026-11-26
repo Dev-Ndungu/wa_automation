@@ -9,7 +9,7 @@ process.env.DATABASE_PATH = `/tmp/wa-joins-test-${process.pid}.db`;
 
 const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
-const { JoinQueueService } = await import('./service.js');
+const { JoinQueueService, millisecondsUntilQuietBlockEnds } = await import('./service.js');
 const { recordJoin } = await import('../safety/limits.js');
 
 import assert from 'node:assert/strict';
@@ -17,7 +17,7 @@ import { rmSync } from 'node:fs';
 import test, { after, before, mock } from 'node:test';
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import { actionLog, joinQueue } from '../db/schema.js';
+import { actionLog, groupInviteLinks, joinQueue, whatsappAccounts } from '../db/schema.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 import type { JoinPolicy } from '../onboarding/policy.js';
 
@@ -102,6 +102,36 @@ test('processNextDue joins one due item and marks it JOINED', async () => {
   });
 });
 
+test('a paused account never joins, even from a manual queue kick', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.insert(whatsappAccounts).values({
+      id: 'paused-joins', name: 'Paused joins', phone: null, onboardingPausedReason: 'operator pause',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    }).onConflictDoNothing();
+    const joinedCodes: string[] = [];
+    const service = new JoinQueueService(whatsappStub('CONNECTED', joinedCodes), loggerStub, 'paused-joins');
+    await service.enqueue({ links: ['https://chat.whatsapp.com/AbcD_12345'] });
+    await service.processNextDue();
+    assert.deepEqual(joinedCodes, []);
+    const [row] = await db.select().from(joinQueue).where(eq(joinQueue.accountId, 'paused-joins'));
+    assert.equal(row.status, 'QUEUED');
+  });
+});
+
+test('processNextDue does not start a join inside a quiet block', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    const joinedCodes: string[] = [];
+    const service = new JoinQueueService(whatsappStub('CONNECTED', joinedCodes), loggerStub);
+    await service.enqueue({ links: ['https://chat.whatsapp.com/Quiet1'] });
+    const block = [{ startMinute: 540, endMinute: 541 }]; // 09:00-09:01 EAT
+    assert.equal(millisecondsUntilQuietBlockEnds(block), 60_000);
+    await service.processNextDue(undefined, block);
+    assert.deepEqual(joinedCodes, []);
+  });
+});
+
 test('processNextDue leaves items queued while the account is disconnected', async () => {
   await clearTables();
   const joinedCodes: string[] = [];
@@ -135,6 +165,35 @@ test('enqueueOnboarding queues ONBOARDING rows without duplicating', async () =>
   const rows = await db.select().from(joinQueue);
   assert.ok(rows.every((row) => row.source === 'ONBOARDING'));
   assert.equal(await service.enqueueOnboarding([{ inviteUrl: 'https://chat.whatsapp.com/ONB1', inviteCode: 'ONB1' }]), 0);
+});
+
+test('an expired invite clears its cached pool link', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.delete(groupInviteLinks);
+    const inviteUrl = 'https://chat.whatsapp.com/EXPIRED1';
+    await db.insert(groupInviteLinks).values({
+      groupJid: 'expired@g.us', inviteUrl, fetchedAt: new Date().toISOString(), fetchedByAccountId: 'main',
+    });
+    const stub = whatsappStub('CONNECTED');
+    stub.joinGroup = async () => { throw new Error('item-not-found'); };
+    const service = new JoinQueueService(stub, loggerStub);
+    await service.enqueueOnboarding([{ inviteUrl, inviteCode: 'EXPIRED1' }]);
+    await service.processNextDue();
+    assert.equal((await db.select().from(groupInviteLinks).where(eq(groupInviteLinks.inviteUrl, inviteUrl))).length, 0);
+    const [row] = await db.select().from(joinQueue).where(eq(joinQueue.inviteUrl, inviteUrl));
+    assert.equal(row.status, 'FAILED');
+  });
+});
+
+test('hasPendingOnboarding only sees queued auto-joins', async () => {
+  await clearTables();
+  const service = new JoinQueueService(whatsappStub('CONNECTED'), loggerStub);
+  assert.equal(await service.hasPendingOnboarding(), false);
+  await service.enqueue({ links: ['https://chat.whatsapp.com/MANUAL1'] });
+  assert.equal(await service.hasPendingOnboarding(), false, 'manual queue items do not hold catch-up open');
+  await service.enqueueOnboarding([{ inviteUrl: 'https://chat.whatsapp.com/ONB1', inviteCode: 'ONB1' }]);
+  assert.equal(await service.hasPendingOnboarding(), true);
 });
 
 test('processNextDue uses the supplied policy daily cap', async () => {

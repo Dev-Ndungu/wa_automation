@@ -80,7 +80,15 @@ export async function refreshAdminLinks(
   let remaining = Math.max(0, MAX_FETCHES_PER_DAY - fetchedToday);
   let refreshed = 0;
 
-  for (const group of adminGroups) {
+  // Never-cached groups come first: a full day of TTL refreshes must not
+  // starve groups that have never had a link fetched at all.
+  const missing = adminGroups.filter((group) => !cachedByGroup.has(group.jid));
+  const stale = adminGroups.filter((group) => {
+    const existing = cachedByGroup.get(group.jid);
+    return Boolean(existing) && now.getTime() - Date.parse(existing!.fetchedAt) >= CACHE_TTL_MS;
+  });
+
+  for (const group of [...missing, ...stale]) {
     if (remaining === 0) break;
     const existing = cachedByGroup.get(group.jid);
     if (existing && now.getTime() - Date.parse(existing.fetchedAt) < CACHE_TTL_MS) continue;
