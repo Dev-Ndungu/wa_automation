@@ -17,7 +17,7 @@ import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import { campaigns, groups, whatsappAccounts } from '../db/schema.js';
+import { campaignTargets, campaigns, groups, whatsappAccounts } from '../db/schema.js';
 
 const noop = () => {};
 const loggerStub = { info: noop, error: noop, warn: noop, debug: noop, fatal: noop, trace: noop, silent: noop, child: noop } as unknown as FastifyBaseLogger;
@@ -110,23 +110,31 @@ test('creating an account runtime starts the join queue processor', async () => 
   }
 });
 
-test('a status campaign stays on the owner account and has no distribution', async () => {
+test('a status campaign splits across accounts that are members', async () => {
   const accounts = new AccountService(loggerStub);
   const secondRuntime = await accounts.get(SECOND_ACCOUNT_ID);
   (secondRuntime.whatsapp as unknown as { getStatus: () => { state: string } }).getStatus = () => ({
     state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null,
   });
   const mainRuntime = await accounts.get('main');
-  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Owner status', label: 'Owner status' });
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Split status', label: 'Split status' });
   const created = await accounts.createCampaign('main', {
-    name: 'Owner status', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
-    groupJids: ['split-one@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
-  }) as { distributionId: string | null; targets: Array<{ groupJid: string }> };
-  assert.equal(created.distributionId, null);
-  assert.deepEqual(created.targets.map((target) => target.groupJid), ['split-one@g.us']);
-  const rows = await db.select().from(campaigns).where(eq(campaigns.name, 'Owner status'));
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].accountId, 'main');
+    name: 'Split status', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['split-one@g.us', 'split-two@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  }) as { id: string; distributionId: string | null; targets: Array<{ groupJid: string }>; accounts?: Array<unknown> };
+  assert.ok(created.distributionId, 'status campaigns use the same shard model');
+  assert.equal(created.targets.length, 2);
+  assert.equal(created.accounts?.length, 2);
+
+  const rows = await db.select().from(campaigns).where(eq(campaigns.distributionId, created.distributionId));
+  assert.deepEqual(rows.map((row) => row.accountId).sort(), ['main', SECOND_ACCOUNT_ID]);
+  assert.ok(rows.every((row) => row.deliveryMode === 'GROUP_STATUS'));
+  const secondShard = rows.find((row) => row.accountId === SECOND_ACCOUNT_ID)!;
+  const secondTargets = await db.select({ groupJid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, secondShard.id));
+  assert.deepEqual(secondTargets.map((target) => target.groupJid), ['split-two@g.us']);
+
+  await accounts.campaignAction(created.id, 'delete');
 });
 
 test('creating an account starts onboarding at FRESH and references main', async () => {

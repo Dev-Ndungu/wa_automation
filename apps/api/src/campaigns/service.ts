@@ -11,6 +11,7 @@ import type { WASocket } from '@whiskeysockets/baileys';
 import type { GroupStatusContent } from '../whatsapp/group-status.js';
 import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, drawCampaignWarmupSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawSendGapSeconds, drawStatusGroupCooldownMs, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, millisecondsUntilSendWindowOpens, recordSend, SEND_DAILY_LIMIT, SEND_GAP, sendsToday, STATUS_GROUP_COOLDOWN } from '../safety/limits.js';
 import { canDeliverTarget, cooldownWarnings, type CampaignSchedule, validateExplicitTargets, validateSchedule } from './policy.js';
+import { lastGroupSend, recordGroupSend } from './group-activity.js';
 
 const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
@@ -849,12 +850,15 @@ export class CampaignService {
     const [eligible] = await db.select({ isExcluded: groups.isExcluded }).from(groups)
       .where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, group.jid))).limit(1);
     if (!eligible || eligible.isExcluded) return;
-    const recipients = await db.select({ id: campaigns.id, status: campaigns.status, distributionId: campaigns.distributionId }).from(campaigns).where(and(
+    const recipients = await db.select({ id: campaigns.id, status: campaigns.status, distributionId: campaigns.distributionId, sourceAccountId: campaigns.sourceAccountId }).from(campaigns).where(and(
       eq(campaigns.accountId, this.accountId),
       eq(campaigns.autoAddJoinedGroups, true),
       inArray(campaigns.status, ['DRAFT', 'QUEUED', 'RUNNING', 'PAUSED']),
     ));
     for (const campaign of recipients) {
+      // Only the owner's joins may expand a distribution; an onboarding join
+      // on a fresh account must never silently grow a campaign.
+      if (campaign.distributionId && campaign.sourceAccountId !== this.accountId) continue;
       const existing = await db.select({ id: campaignTargets.id }).from(campaignTargets)
         .where(and(eq(campaignTargets.campaignId, campaign.id), eq(campaignTargets.groupJid, group.jid))).limit(1);
       if (existing.length) continue;
@@ -880,6 +884,12 @@ export class CampaignService {
    */
   private async reconcileAllGroupTargets(campaignId: string, liveJids: string[]): Promise<void> {
     if (liveJids.length === 0) return;
+    const [campaign] = await db.select({ distributionId: campaigns.distributionId, sourceAccountId: campaigns.sourceAccountId }).from(campaigns)
+      .where(and(eq(campaigns.id, campaignId), eq(campaigns.accountId, this.accountId))).limit(1);
+    if (!campaign) return;
+    // targetAllGroups is a distribution-level view of the owner's groups. A
+    // non-owner shard must not reconcile its own extra groups into the campaign.
+    if (campaign.distributionId && campaign.sourceAccountId !== this.accountId) return;
     const existing = await db.select({ id: campaignTargets.id, groupJid: campaignTargets.groupJid, status: campaignTargets.status, position: campaignTargets.position })
       .from(campaignTargets).where(eq(campaignTargets.campaignId, campaignId));
     const known = new Set(existing.map((target) => target.groupJid));
@@ -1065,11 +1075,17 @@ export class CampaignService {
       if (!parkedRow && recipient.joinedAt && Number.isFinite(Date.parse(recipient.joinedAt))) {
         blockedUntilMs = Math.max(blockedUntilMs, Date.parse(recipient.joinedAt) + drawGroupGraceMs());
       }
+      // A group can be targeted by more than one account in a split campaign;
+      // the cross-account stamp keeps the cooldown even when the previous send
+      // came from a different account's shard.
+      const crossAccount = await lastGroupSend(target.groupJid);
       // A Community fallback is a normal group message, so it must respect the
       // message cooldown as well as the status cadence.
       const lastSendCandidates = fallbackMessage
-        ? [recipient.lastStatusSentAt, recipient.lastCampaignSentAt]
-        : [statusMode ? recipient.lastStatusSentAt : recipient.lastCampaignSentAt];
+        ? [recipient.lastStatusSentAt, recipient.lastCampaignSentAt, crossAccount.statusAt, crossAccount.campaignAt]
+        : statusMode
+          ? [recipient.lastStatusSentAt, crossAccount.statusAt]
+          : [recipient.lastCampaignSentAt, crossAccount.campaignAt];
       const lastSendMs = Math.max(0, ...lastSendCandidates.map((value) => value && Number.isFinite(Date.parse(value)) ? Date.parse(value) : 0));
       const cooldownMinMs = (statusMode ? STATUS_GROUP_COOLDOWN.minHours : GROUP_COOLDOWN.minHours) * 3_600_000;
       if (lastSendMs > 0 && lastSendMs + cooldownMinMs > Date.now()) {
@@ -1198,8 +1214,11 @@ export class CampaignService {
             ...(fallbackMessage ? { lastCampaignSentAt: sentAt } : {}),
             updatedAt: sentAt,
           }).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, target.groupJid)));
+          await recordGroupSend(target.groupJid, 'STATUS', sentAt);
+          if (fallbackMessage) await recordGroupSend(target.groupJid, 'MESSAGE', sentAt);
         } else {
           await db.update(groups).set({ lastCampaignSentAt: sentAt, updatedAt: sentAt }).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, target.groupJid)));
+          await recordGroupSend(target.groupJid, 'MESSAGE', sentAt);
         }
         // A real delivery proves the connection works: the failure streak is over.
         this.consecutiveSendFailures = 0;

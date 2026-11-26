@@ -25,7 +25,7 @@ import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { and, eq, inArray } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
-import { actionLog, campaignSources, campaignTargets, campaigns, groups, operationalLogs, sourceMessages, whatsappAccounts } from '../db/schema.js';
+import { actionLog, campaignSources, campaignTargets, campaigns, groupActivity, groups, operationalLogs, sourceMessages, whatsappAccounts } from '../db/schema.js';
 import { combineCampaignShards } from './coordinator.js';
 import type { WhatsAppManager, WhatsAppStatus } from '../whatsapp/manager.js';
 
@@ -37,6 +37,7 @@ const sentCalls: SentCall[] = [];
 // Delivery times kept in lockstep with sentCalls, for pacing assertions.
 const sendTimes: number[] = [];
 const statusCalls: Array<{ jid: string; content: unknown }> = [];
+const groupJoinedHandlers: Array<(group: { jid: string; name: string }) => void | Promise<void>> = [];
 let liveGroupJids: string[] = [];
 const noop = () => {};
 
@@ -54,7 +55,9 @@ const whatsappStub = {
   participatingGroupJids: async () => liveGroupJids,
   getStatus: () => ({ state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }),
   subscribe: () => noop,
-  subscribeGroupJoined: () => noop,
+  subscribeGroupJoined: (handler: (group: { jid: string; name: string }) => void | Promise<void>) => {
+    groupJoinedHandlers.push(handler);
+  },
 } as unknown as WhatsAppManager;
 
 const loggerStub = {
@@ -942,6 +945,119 @@ test('starting a status campaign while disconnected is rejected', async () => {
     groupJids: ['offline-status@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
   } as never);
   await assert.rejects(() => offline.start(created.id), /must be connected/);
+});
+
+test('a status sent by one account parks the same group on another account', async () => {
+  const secondAccountId = `status-second-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: secondAccountId, name: `Status second ${secondAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  await insertGroup('cross-account-status@g.us', 'Cross account status');
+  await insertGroup('cross-account-status@g.us', 'Cross account status', undefined, secondAccountId);
+  await insertGroup('second-author-status@g.us', 'Second author status', undefined, secondAccountId);
+
+  const captured = await service.captureManualSource({ text: 'Cross account status', label: 'Cross account status' });
+  const first = await service.create({
+    name: 'Cross account status A', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['cross-account-status@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  statusCalls.length = 0;
+  await service.start(first.id);
+  await waitForTargetsSent(first.id, 10_000, 1);
+  assert.deepEqual(statusCalls.map((call) => call.jid), ['cross-account-status@g.us']);
+  const [activity] = await db.select().from(groupActivity).where(eq(groupActivity.groupJid, 'cross-account-status@g.us'));
+  assert.ok(activity?.lastStatusSentAt, 'the send is recorded across accounts');
+
+  const secondStatusCalls: string[] = [];
+  const secondStub = {
+    ...whatsappStub,
+    sendGroupStatus: async (jid: string) => { secondStatusCalls.push(jid); },
+  } as unknown as WhatsAppManager;
+  const second = new CampaignService(secondStub, loggerStub, secondAccountId, {
+    minSendGapSeconds: 0, sendGapSeconds: () => 0, warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0, dailyBudgetResetMs: () => 300, sendWindowDelayMs: () => 0,
+  });
+  const secondCaptured = await second.captureManualSource({ text: 'Second status', label: 'Second status' });
+  const secondCampaign = await second.create({
+    name: 'Cross account status B', sourceMessageIds: [secondCaptured.sources[0].id],
+    groupJids: ['cross-account-status@g.us', 'second-author-status@g.us'],
+    deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  await second.start(secondCampaign.id);
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const [authorTarget] = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+      .where(and(eq(campaignTargets.campaignId, secondCampaign.id), eq(campaignTargets.groupJid, 'second-author-status@g.us')));
+    if (authorTarget?.status === 'SENT') break;
+    if (Date.now() >= deadline) assert.fail('the second account did not send its own status');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.deepEqual(secondStatusCalls, ['second-author-status@g.us'], 'the shard account is the status author');
+  const [parked] = await db.select({ status: campaignTargets.status, scheduledAt: campaignTargets.scheduledAt }).from(campaignTargets)
+    .where(and(eq(campaignTargets.campaignId, secondCampaign.id), eq(campaignTargets.groupJid, 'cross-account-status@g.us')));
+  assert.equal(parked.status, 'WAITING');
+  assert.ok(Date.parse(parked.scheduledAt!) - Date.now() >= 47 * 3_600_000);
+  await second.stop(secondCampaign.id);
+});
+
+test('only the owner shard reconciles targetAllGroups for a distribution', async () => {
+  const secondAccountId = `reconcile-second-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: secondAccountId, name: `Reconcile second ${secondAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  await insertGroup('reconcile-shared@g.us', 'Reconcile shared');
+  await insertGroup('reconcile-shared@g.us', 'Reconcile shared', undefined, secondAccountId);
+  await insertGroup('reconcile-owner-extra@g.us', 'Reconcile owner extra');
+  await insertGroup('reconcile-second-extra@g.us', 'Reconcile second extra', undefined, secondAccountId);
+
+  const captured = await service.captureManualSource({ text: 'Reconcile status', label: 'Reconcile status' });
+  const plan = await service.plan({
+    name: 'Reconcile distribution', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['reconcile-shared@g.us'], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = `reconcile-dist-${randomUUID()}`;
+  const ownerShard = await service.createFromPlan(plan, ['reconcile-shared@g.us'], { distributionId, sourceAccountId: 'main' });
+  const second = new CampaignService(whatsappStub, loggerStub, secondAccountId);
+  const secondShard = await second.createFromPlan(plan, ['reconcile-shared@g.us'], { distributionId, sourceAccountId: 'main' });
+
+  type Reconcile = (id: string, live: string[]) => Promise<void>;
+  const reconcile = (instance: InstanceType<typeof CampaignService>) => (instance as unknown as { reconcileAllGroupTargets: Reconcile }).reconcileAllGroupTargets.bind(instance);
+  const live = ['reconcile-shared@g.us', 'reconcile-owner-extra@g.us', 'reconcile-second-extra@g.us'];
+  await reconcile(service)(ownerShard.id, live);
+  await reconcile(second)(secondShard.id, live);
+
+  const jidsFor = async (campaignId: string) => (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, campaignId))).map((row) => row.jid).sort();
+  assert.deepEqual(await jidsFor(ownerShard.id), ['reconcile-owner-extra@g.us', 'reconcile-shared@g.us']);
+  assert.deepEqual(await jidsFor(secondShard.id), ['reconcile-shared@g.us'], 'a non-owner shard never reconciles its own groups');
+});
+
+test('a group joined on a non-owner account is not auto-added to a distribution', async () => {
+  const secondAccountId = `auto-add-second-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: secondAccountId, name: `Auto add second ${secondAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  await insertGroup('auto-add-shared@g.us', 'Auto add shared');
+  await insertGroup('auto-add-shared@g.us', 'Auto add shared', undefined, secondAccountId);
+  await insertGroup('auto-add-owner-new@g.us', 'Auto add owner new');
+  await insertGroup('auto-add-second-new@g.us', 'Auto add second new', undefined, secondAccountId);
+
+  const captured = await service.captureManualSource({ text: 'Auto add', label: 'Auto add' });
+  const plan = await service.plan({
+    name: 'Auto add distribution', sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['auto-add-shared@g.us'], autoAddJoinedGroups: true, schedule: { type: 'ONCE' },
+  } as never);
+  const distributionId = `auto-add-dist-${randomUUID()}`;
+  const ownerShard = await service.createFromPlan(plan, ['auto-add-shared@g.us'], { distributionId, sourceAccountId: 'main' });
+  const before = groupJoinedHandlers.length;
+  const second = new CampaignService(whatsappStub, loggerStub, secondAccountId);
+  const secondShard = await second.createFromPlan(plan, [], { distributionId, sourceAccountId: 'main' });
+  const secondHandler = groupJoinedHandlers[before];
+  await secondHandler({ jid: 'auto-add-second-new@g.us', name: 'Auto add second new' });
+
+  const jidsFor = async (campaignId: string) => (await db.select({ jid: campaignTargets.groupJid }).from(campaignTargets)
+    .where(eq(campaignTargets.campaignId, campaignId))).map((row) => row.jid).sort();
+  assert.deepEqual(await jidsFor(secondShard.id), [], 'a non-owner join never expands a campaign');
+
+  await groupJoinedHandlers[0]({ jid: 'auto-add-owner-new@g.us', name: 'Auto add owner new' });
+  assert.deepEqual(await jidsFor(ownerShard.id), ['auto-add-owner-new@g.us', 'auto-add-shared@g.us']);
 });
 
 test('targetAllGroups adds a newly synced group', async () => {
