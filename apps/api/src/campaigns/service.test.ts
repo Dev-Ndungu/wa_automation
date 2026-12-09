@@ -17,7 +17,7 @@ process.env.DATABASE_PATH = `/tmp/wa-control-test-${process.pid}.db`;
 const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
 const { CampaignService } = await import('./service.js');
-const { SEND_DAILY_LIMIT } = await import('../safety/limits.js');
+const { MESSAGE_SEND_DAILY_LIMIT, STATUS_SEND_DAILY_LIMIT } = await import('../safety/limits.js');
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -72,7 +72,7 @@ const loggerStub = {
 // day boundary.
 const service = new CampaignService(whatsappStub, loggerStub, 'main', {
   minSendGapSeconds: 0,
-  sendGapSeconds: () => 0,
+  failureGapSeconds: () => 0,
   warmupSeconds: () => 0,
   reconnectSettleMs: () => 0,
   dailyBudgetResetMs: () => 300,
@@ -151,13 +151,13 @@ async function waitForParkedTarget(campaignId: string, timeoutMs = 3_000): Promi
   }
 }
 
-/** Poll until the campaign is PAUSED with the budget pauseReason. */
+/** Poll until the campaign is PAUSED with a daily-budget pauseReason. */
 async function waitForPause(campaignId: string, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const [campaign] = await db.select({ status: campaigns.status, pauseReason: campaigns.pauseReason })
       .from(campaigns).where(eq(campaigns.id, campaignId)).limit(1);
-    if (campaign?.status === 'PAUSED' && campaign.pauseReason?.includes('Daily send limit')) return;
+    if (campaign?.status === 'PAUSED' && campaign.pauseReason?.includes('limit reached')) return;
     if (Date.now() >= deadline) {
       assert.fail(`campaign ${campaignId} did not auto-pause on the budget: ${JSON.stringify(campaign)}`);
     }
@@ -313,7 +313,7 @@ test('resume never releases a target whose send is still in flight', async () =>
     }),
   } as unknown as WhatsAppManager;
   const slow = new CampaignService(slowStub, loggerStub, 'main', {
-    minSendGapSeconds: 0, sendGapSeconds: () => 0, warmupSeconds: () => 0,
+    minSendGapSeconds: 0, failureGapSeconds: () => 0, warmupSeconds: () => 0,
     reconnectSettleMs: () => 0, dailyBudgetResetMs: () => 300, sendWindowDelayMs: () => 0,
   });
   const captured = await slow.captureManualSource({ text: 'In flight', label: 'In flight' });
@@ -444,6 +444,41 @@ test('combined capture refreshes the originals in place and appends new files', 
   assert.equal(typeof newRow.imageDataUrl, 'string', 'new row must be the captured image file');
 });
 
+test('a captionless image campaign can be edited without inventing text', async () => {
+  const captured = await service.captureManualSource({
+    text: '', label: 'Captionless', files: [{ kind: 'image', dataUrl: TINY_PNG }],
+  });
+  assert.deepEqual(captured.sources.map((source) => source.kind), ['image']);
+
+  // Clearing a caption must be allowed for media; the text row guard exists
+  // only so a caption clear cannot turn a text source into an empty send.
+  const cleared = await service.captureManualSource({
+    text: '', label: 'Captionless', updateSourceIds: captured.sources.map((source) => source.id),
+  });
+  assert.equal(cleared.text, '');
+  assert.deepEqual(cleared.sources.map((source) => source.kind), ['image']);
+
+  // Adding another image while keeping the captionless original follows the
+  // combined path, which must also accept an empty caption.
+  const combined = await service.captureManualSource({
+    text: '', label: 'Captionless', updateSourceIds: captured.sources.map((source) => source.id),
+    files: [{ kind: 'image', dataUrl: TINY_PNG }],
+  });
+  assert.equal(combined.sources.length, 2);
+
+  const [row] = await db.select({ payload: sourceMessages.payload }).from(sourceMessages)
+    .where(eq(sourceMessages.id, captured.sources[0].id));
+  const payload = JSON.parse(row.payload) as Record<string, unknown>;
+  assert.equal(payload.caption, '');
+  assert.equal(typeof payload.imageDataUrl, 'string');
+
+  const textSource = await service.captureManualSource({ text: 'Keep me', label: 'Text source' });
+  await assert.rejects(
+    () => service.captureManualSource({ text: '', label: 'Text source', updateSourceIds: [textSource.sources[0].id] }),
+    /text source cannot be empty/,
+  );
+});
+
 test('cooldown parks a recently sent group as WAITING until the cooldown passes', async () => {
   const jid = `cooldown-${randomUUID()}@g.us`;
   await insertGroup(jid, 'Cooldown Group', { lastCampaignSentAt: new Date().toISOString() });
@@ -502,12 +537,12 @@ test('grace period parks a newly joined group as WAITING until the grace passes'
 });
 
 test('daily send budget pauses the campaign before any message goes out', async () => {
-  // The daily budget is the frozen SEND_DAILY_LIMIT constant in safety/limits.ts;
+  // The daily budget is the frozen MESSAGE_SEND_DAILY_LIMIT constant in safety/limits.ts;
   // reaching it means filling the action log with that many SEND rows for today
   // (the same rows recordSend() writes for real sends).
   const createdAt = new Date().toISOString();
   const budgetRowIds: string[] = [];
-  const rows = Array.from({ length: SEND_DAILY_LIMIT }, () => {
+  const rows = Array.from({ length: MESSAGE_SEND_DAILY_LIMIT }, () => {
     const id = randomUUID();
     budgetRowIds.push(id);
     return { id, accountId: 'main', action: 'SEND' as const, createdAt };
@@ -575,7 +610,7 @@ test('daily send budget pauses the campaign before any message goes out', async 
 test('shuffled multi-target send records every send in the action log', async () => {
   // Earlier tests recorded SEND rows (the multi-file send); deleting them makes
   // the action-log count deterministic for this test. The frozen daily budget
-  // (SEND_DAILY_LIMIT) is far above the two sends here regardless of test order.
+  // (MESSAGE_SEND_DAILY_LIMIT) is far above the two sends here regardless of test order.
   await db.delete(actionLog).where(eq(actionLog.accountId, 'main'));
   sentCalls.length = 0;
 
@@ -602,8 +637,8 @@ test('shuffled multi-target send records every send in the action log', async ()
   assert.equal(sentCalls.length, 2, `expected 2 sends, got ${sentCalls.length}: ${JSON.stringify(sentCalls.map((call) => call.jid))}`);
   const sends = await db.select({ action: actionLog.action }).from(actionLog)
     .where(eq(actionLog.accountId, 'main'));
-  const sendRows = sends.filter((row) => row.action === 'SEND');
-  assert.equal(sendRows.length, 2, `expected exactly 2 SEND rows, got ${JSON.stringify(sendRows)}`);
+  const sendRows = sends.filter((row) => row.action === 'SEND_MESSAGE');
+  assert.equal(sendRows.length, 2, `expected exactly 2 SEND_MESSAGE rows, got ${JSON.stringify(sendRows)}`);
 });
 
 test('concurrent campaigns keep every account send at least the minimum gap apart', async () => {
@@ -615,7 +650,7 @@ test('concurrent campaigns keep every account send at least the minimum gap apar
   // what is under test here.
   const pacedService = new CampaignService(whatsappStub, loggerStub, 'main', {
     minSendGapSeconds: 2,
-    sendGapSeconds: () => 0,
+    failureGapSeconds: () => 0,
     warmupSeconds: () => 0,
     reconnectSettleMs: () => 0,
     dailyBudgetResetMs: () => 60_000,
@@ -669,7 +704,10 @@ test('concurrent campaigns keep every account send at least the minimum gap apar
  *  bails out; only the settle-transition logic sees the pushed events. */
 function controllableWhatsapp(onSend: () => Promise<void>): { fake: WhatsAppManager; push: (state: WhatsAppStatus['state']) => void } {
   const listeners = new Set<(status: WhatsAppStatus) => void>();
-  const connectedStatus: WhatsAppStatus = { state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null };
+  const connectedStatus: WhatsAppStatus = {
+    state: 'CONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null,
+    connectedSince: null, lastDisconnectAt: null, offlineTodaySeconds: 0, reconnectAttempt: 0,
+  };
   const fake = {
     getSocket: () => ({ sendMessage: async () => { await onSend(); } }),
     getStatus: () => connectedStatus,
@@ -704,9 +742,11 @@ test('settle window gates the first send after a reconnect and is re-drawn per r
   const { fake, push } = controllableWhatsapp(async () => { sentCalls.push({ jid: 'fake', content: {} }); sendTimes.push(Date.now()); });
   const settleService = new CampaignService(fake, loggerStub, 'main', {
     minSendGapSeconds: 0,
-    sendGapSeconds: () => 0,
+    failureGapSeconds: () => 0,
     warmupSeconds: () => 0,
     reconnectSettleMs: () => 2000,
+    // Every reconnect in this test is a real outage, so the flap shortcut never applies.
+    reconnectFlapSeconds: 0,
     dailyBudgetResetMs: () => 60_000,
     sendWindowDelayMs: () => 0,
   });
@@ -750,6 +790,45 @@ test('settle window gates the first send after a reconnect and is re-drawn per r
   assert.equal(sendTimes.length, 4);
 });
 
+test('a brief flap does not arm the settle window, so sending resumes immediately', async () => {
+  // A drop that resolves inside the flap threshold is not a resumed session:
+  // stacking a fresh quiet window on it would only waste sending time.
+  const { fake, push } = controllableWhatsapp(async () => { sentCalls.push({ jid: 'fake', content: {} }); sendTimes.push(Date.now()); });
+  const flapService = new CampaignService(fake, loggerStub, 'main', {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 2000,
+    reconnectFlapSeconds: 5,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+  });
+  sentCalls.length = 0;
+  sendTimes.length = 0;
+
+  push('DISCONNECTED');
+  push('CONNECTED');
+  const returnedAtMs = Date.now();
+
+  const jids = [`flap-${randomUUID()}-a@g.us`, `flap-${randomUUID()}-b@g.us`];
+  for (const jid of jids) await insertGroup(jid, `Flap ${jid}`);
+  const captured = await flapService.captureManualSource({ text: 'Flap probe', label: 'Flap probe' });
+  const campaign = await flapService.create({
+    name: `Flap campaign ${randomUUID()}`,
+    sourceMessageId: undefined,
+    sourceMessageIds: [captured.sources[0].id],
+    groupJids: jids,
+    schedule: { type: 'ONCE' },
+    shuffleOrder: false,
+  });
+  await flapService.runNow(campaign.id);
+  await waitForTargetsSent(campaign.id);
+  await waitForCampaignStatus(campaign.id, 'COMPLETED');
+
+  assert.ok(sendTimes.length === 2, 'both targets must have been sent');
+  assert.ok(sendTimes[0] - returnedAtMs < 1500, `first send after a flap fired ${sendTimes[0] - returnedAtMs}ms in; a brief flap must not add a settle window`);
+});
+
 test('circuit breaker pauses every running campaign after consecutive send failures and clears on run now', async () => {
   let failSends = true;
   const { fake } = controllableWhatsapp(async () => {
@@ -758,7 +837,7 @@ test('circuit breaker pauses every running campaign after consecutive send failu
   });
   const breakerService = new CampaignService(fake, loggerStub, 'main', {
     minSendGapSeconds: 0,
-    sendGapSeconds: () => 0,
+    failureGapSeconds: () => 0,
     warmupSeconds: () => 0,
     reconnectSettleMs: () => 0,
     dailyBudgetResetMs: () => 60_000,
@@ -824,15 +903,15 @@ test('circuit breaker pauses every running campaign after consecutive send failu
   assert.equal(stillPausedB.status, 'PAUSED', 'running one campaign again must not resume the others');
 });
 
-test('the daily send cap allows exactly SEND_DAILY_LIMIT sends and refuses the next', async () => {
+test('the daily send cap allows exactly MESSAGE_SEND_DAILY_LIMIT sends and refuses the next', async () => {
   // Prove the boundary rather than just "at the limit": with one send still
   // available the message must go out, and the very next one must be refused.
   const clearSends = () => db.delete(actionLog)
-    .where(and(eq(actionLog.accountId, 'main'), eq(actionLog.action, 'SEND')));
+    .where(and(eq(actionLog.accountId, 'main'), inArray(actionLog.action, ['SEND', 'SEND_MESSAGE', 'SEND_STATUS'])));
   await clearSends();
   const at = new Date().toISOString();
   const seeded: string[] = [];
-  const rows = Array.from({ length: SEND_DAILY_LIMIT - 1 }, () => {
+  const rows = Array.from({ length: MESSAGE_SEND_DAILY_LIMIT - 1 }, () => {
     const id = randomUUID();
     seeded.push(id);
     return { id, accountId: 'main', action: 'SEND' as const, createdAt: at };
@@ -845,7 +924,7 @@ test('the daily send cap allows exactly SEND_DAILY_LIMIT sends and refuses the n
   await insertGroup(blockedJid, 'Cap blocked');
   const captured = await service.captureManualSource({ text: 'Cap probe', label: 'Cap' });
 
-  // Send #SEND_DAILY_LIMIT: one slot left, so this must be delivered.
+  // Send #MESSAGE_SEND_DAILY_LIMIT: one slot left, so this must be delivered.
   const allowed = await service.create({
     name: 'Cap allowed', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
     groupJids: [lastAllowedJid], schedule: { type: 'ONCE' }, shuffleOrder: false,
@@ -864,9 +943,73 @@ test('the daily send cap allows exactly SEND_DAILY_LIMIT sends and refuses the n
   await service.runNow(blocked.id);
   await waitForPause(blocked.id);
   assert.equal(sentCalls.length, 0, 'the send after the cap must never be delivered');
+  // Stop it before the simulated budget reset fires: a paused campaign resumes
+  // itself after dailyBudgetResetMs (300ms here), and that resume must not send
+  // into a later test once this one has cleared the seeded budget.
+  await service.stop(blocked.id);
 
   await db.delete(actionLog).where(inArray(actionLog.id, seeded));
   await clearSends();
+});
+
+test('status posts and group messages draw from separate daily budgets', async () => {
+  await db.delete(actionLog).where(eq(actionLog.accountId, 'main'));
+  const at = new Date().toISOString();
+  const fillBudget = (action: 'SEND_STATUS' | 'SEND_MESSAGE', count: number) => db.insert(actionLog).values(
+    Array.from({ length: count }, () => ({ id: randomUUID(), accountId: 'main', action, createdAt: at })),
+  );
+  const messageCampaign = async (label: string) => {
+    const jid = `${label}-${randomUUID()}@g.us`;
+    await insertGroup(jid, label);
+    const captured = await service.captureManualSource({ text: label, label });
+    return service.create({
+      name: label, sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+      groupJids: [jid], schedule: { type: 'ONCE' }, shuffleOrder: false,
+    });
+  };
+  const statusCampaign = async (label: string) => {
+    const jid = `${label}-${randomUUID()}@g.us`;
+    await insertGroup(jid, label);
+    const captured = await service.captureManualSource({ text: label, label });
+    return service.create({
+      name: label, sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+      groupJids: [jid], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' }, shuffleOrder: false,
+    });
+  };
+
+  // A spent status budget must not block ordinary group messages...
+  await fillBudget('SEND_STATUS', STATUS_SEND_DAILY_LIMIT);
+  sentCalls.length = 0;
+  const messageWhileStatusFull = await messageCampaign('Split budget message');
+  await service.runNow(messageWhileStatusFull.id);
+  await waitForTargetsSent(messageWhileStatusFull.id, 10_000, 1);
+  assert.equal(sentCalls.length, 1, `a message campaign must ignore the status budget: ${JSON.stringify(sentCalls.map((call) => [call.jid, call.content]))}`);
+
+  // ...while a status campaign pauses before claiming a target.
+  statusCalls.length = 0;
+  const statusWhileStatusFull = await statusCampaign('Split budget status');
+  await service.runNow(statusWhileStatusFull.id);
+  await waitForPause(statusWhileStatusFull.id);
+  assert.equal(statusCalls.length, 0, 'a spent status budget must stop the status campaign');
+  await service.stop(statusWhileStatusFull.id);
+
+  // The reverse must hold too: a spent message budget leaves statuses alone.
+  await db.delete(actionLog).where(eq(actionLog.accountId, 'main'));
+  await fillBudget('SEND_MESSAGE', MESSAGE_SEND_DAILY_LIMIT);
+  statusCalls.length = 0;
+  const statusWhileMessageFull = await statusCampaign('Split budget status 2');
+  await service.runNow(statusWhileMessageFull.id);
+  await waitForTargetsSent(statusWhileMessageFull.id, 10_000, 1);
+  assert.equal(statusCalls.length, 1, 'a status campaign must ignore the message budget');
+
+  sentCalls.length = 0;
+  const messageWhileMessageFull = await messageCampaign('Split budget message 2');
+  await service.runNow(messageWhileMessageFull.id);
+  await waitForPause(messageWhileMessageFull.id);
+  assert.equal(sentCalls.length, 0, 'a spent message budget must stop the message campaign');
+  await service.stop(messageWhileMessageFull.id);
+
+  await db.delete(actionLog).where(eq(actionLog.accountId, 'main'));
 });
 
 test('a status campaign expands targetAllGroups to non-excluded groups', async () => {
@@ -979,7 +1122,7 @@ test('starting a status campaign while disconnected is rejected', async () => {
   await insertGroup('offline-status@g.us', 'Offline status');
   const offlineStub = { ...whatsappStub, getStatus: () => ({ state: 'DISCONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null }) } as unknown as WhatsAppManager;
   const offline = new CampaignService(offlineStub, loggerStub, 'main', {
-    minSendGapSeconds: 0, sendGapSeconds: () => 0, warmupSeconds: () => 0,
+    minSendGapSeconds: 0, failureGapSeconds: () => 0, warmupSeconds: () => 0,
     reconnectSettleMs: () => 0, dailyBudgetResetMs: () => 300, sendWindowDelayMs: () => 0,
   });
   const captured = await service.captureManualSource({ text: 'Offline status', label: 'Offline status' });
@@ -1016,7 +1159,7 @@ test('a status sent by one account parks the same group on another account', asy
     sendGroupStatus: async (jid: string) => { secondStatusCalls.push(jid); },
   } as unknown as WhatsAppManager;
   const second = new CampaignService(secondStub, loggerStub, secondAccountId, {
-    minSendGapSeconds: 0, sendGapSeconds: () => 0, warmupSeconds: () => 0,
+    minSendGapSeconds: 0, failureGapSeconds: () => 0, warmupSeconds: () => 0,
     reconnectSettleMs: () => 0, dailyBudgetResetMs: () => 300, sendWindowDelayMs: () => 0,
   });
   const secondCaptured = await second.captureManualSource({ text: 'Second status', label: 'Second status' });
@@ -1285,4 +1428,100 @@ test('a recurring pass does not resurrect a cancelled target', async () => {
   } finally {
     await service.stop(created.id).catch(() => undefined);
   }
+});
+
+test('the hourly goal caps an hour, releases the unsent target, and resumes at the next hour', async () => {
+  // The goal is one send per (simulated) hour; the reset is 600ms so the test
+  // can see the next hour arrive. A spent goal must release the target back to
+  // QUEUED rather than leave it claimed in SENDING or fail it.
+  const hourlyAccountId = `hourly-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: hourlyAccountId, name: `Hourly ${hourlyAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const jids = [`hourly-a-${randomUUID()}@g.us`, `hourly-b-${randomUUID()}@g.us`];
+  for (const jid of jids) await insertGroup(jid, `Hourly ${jid}`, undefined, hourlyAccountId);
+  // The goal is one send per simulated hour: shifting hourStartIso is what turns
+  // the hour over, so the test never touches the real clock.
+  let hourStart = new Date().toISOString();
+  const hourlyService = new CampaignService(whatsappStub, loggerStub, hourlyAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+    hourlyPlan: { target: () => 1, spacingMs: () => 0, resetMs: () => 600, startIso: () => hourStart },
+  });
+  const captured = await hourlyService.captureManualSource({ text: 'Hourly probe', label: 'Hourly probe' });
+  const campaign = await hourlyService.create({
+    name: 'Hourly goal', sourceMessageIds: [captured.sources[0].id],
+    groupJids: jids, schedule: { type: 'ONCE' }, shuffleOrder: false,
+  } as never);
+  sentCalls.length = 0;
+  sendTimes.length = 0;
+
+  await hourlyService.start(campaign.id);
+  const deadline = Date.now() + 1_500;
+  for (;;) {
+    const rows = await db.select({ status: campaignTargets.status }).from(campaignTargets)
+      .where(eq(campaignTargets.campaignId, campaign.id));
+    if (rows.filter((row) => row.status === 'SENT').length === 1 && rows.some((row) => row.status === 'QUEUED')) break;
+    if (Date.now() >= deadline) assert.fail(`the second target was never released: ${JSON.stringify(rows)}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(sentCalls.length, 1, 'only the hour goal may send');
+  assert.equal((await db.select({ action: actionLog.action }).from(actionLog)
+    .where(eq(actionLog.accountId, hourlyAccountId))).length, 1, 'one send row for one send');
+
+  // The next hour starts empty, so the campaign may send again.
+  hourStart = new Date(Date.now() + 1).toISOString();
+  await waitForTargetsSent(campaign.id, 5_000, 2);
+  assert.equal(sentCalls.length, 2, 'the next hour resumes the campaign');
+  assert.ok(sendTimes[1] - sendTimes[0] >= 500, `the second send waited for the hour to turn (${sendTimes[1] - sendTimes[0]}ms)`);
+});
+
+test('status posts and group messages share one hourly goal', async () => {
+  // Two campaigns of different kinds on one account: the hour's goal is
+  // account-wide, so a status and a message cannot each spend it.
+  const sharedAccountId = `shared-${randomUUID()}`;
+  const timestamp = new Date().toISOString();
+  await db.insert(whatsappAccounts).values({ id: sharedAccountId, name: `Shared ${sharedAccountId}`, phone: null, createdAt: timestamp, updatedAt: timestamp });
+  const messageJid = `shared-message-${randomUUID()}@g.us`;
+  const statusJid = `shared-status-${randomUUID()}@g.us`;
+  await insertGroup(messageJid, 'Shared message', undefined, sharedAccountId);
+  await insertGroup(statusJid, 'Shared status', undefined, sharedAccountId);
+  const sharedHourStart = new Date().toISOString();
+  const sharedService = new CampaignService(whatsappStub, loggerStub, sharedAccountId, {
+    minSendGapSeconds: 0,
+    failureGapSeconds: () => 0,
+    warmupSeconds: () => 0,
+    reconnectSettleMs: () => 0,
+    dailyBudgetResetMs: () => 60_000,
+    sendWindowDelayMs: () => 0,
+    hourlyPlan: { target: () => 1, spacingMs: () => 0, resetMs: () => 3_600_000, startIso: () => sharedHourStart },
+  });
+  const messageSource = await sharedService.captureManualSource({ text: 'Shared budget message', label: 'Shared budget message' });
+  const messageCampaign = await sharedService.create({
+    name: 'Shared budget message', sourceMessageIds: [messageSource.sources[0].id],
+    groupJids: [messageJid], schedule: { type: 'ONCE' },
+  } as never);
+  const statusSource = await sharedService.captureManualSource({ text: 'Shared budget status', label: 'Shared budget status' });
+  const statusCampaign = await sharedService.create({
+    name: 'Shared budget status', sourceMessageIds: [statusSource.sources[0].id],
+    groupJids: [statusJid], deliveryMode: 'GROUP_STATUS', schedule: { type: 'ONCE' },
+  } as never);
+  sentCalls.length = 0;
+  statusCalls.length = 0;
+
+  await sharedService.start(messageCampaign.id);
+  await sharedService.start(statusCampaign.id);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  assert.equal(sentCalls.length + statusCalls.length, 1, `the account sent ${sentCalls.length} message(s) and ${statusCalls.length} status(es) against a goal of 1`);
+  const rows = await db.select({ campaignId: campaignTargets.campaignId, status: campaignTargets.status }).from(campaignTargets)
+    .where(inArray(campaignTargets.campaignId, [messageCampaign.id, statusCampaign.id]));
+  assert.equal(rows.filter((row) => row.status === 'SENT').length, 1);
+  assert.equal(rows.filter((row) => row.status === 'QUEUED').length, 1, `the other campaign waits instead of failing: ${JSON.stringify(rows)}`);
+  assert.equal(rows.filter((row) => row.status === 'FAILED').length, 0, JSON.stringify(rows));
+  await sharedService.stop(messageCampaign.id).catch(() => undefined);
+  await sharedService.stop(statusCampaign.id).catch(() => undefined);
 });

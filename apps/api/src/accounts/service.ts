@@ -290,11 +290,11 @@ export class AccountService {
         } else {
           // STOPPED/COMPLETED/FAILED shards keep their status but drop stale
           // pending rows (including UNCOVERED) without touching SENT history.
-          await service.updateFromPlan(row.id, plan, [], sourceAccountId, []);
+          await service.applyPlan(row.id, plan, [], sourceAccountId, []);
         }
         continue;
       }
-      await service.updateFromPlan(row.id, plan, targetJids, sourceAccountId, uncoveredJids);
+      await service.applyPlan(row.id, plan, targetJids, sourceAccountId, uncoveredJids);
       if (row.accountId === sourceAccountId) sourceShardId = row.id;
       firstShardId ??= row.id;
     }

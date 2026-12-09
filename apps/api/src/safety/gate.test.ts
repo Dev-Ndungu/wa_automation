@@ -10,7 +10,7 @@ process.env.DATABASE_PATH = `/tmp/wa-safety-test-${process.pid}.db`;
 
 const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
-const { burstJoinDenied, dailyJoinDenied, JOIN_BURST, JOIN_DAILY_LIMIT, joinsInWindow, joinsToday, lastJoinAt, sendsToday } = await import('../safety/limits.js');
+const { burstJoinDenied, dailyJoinDenied, JOIN_BURST, JOIN_DAILY_LIMIT, joinsInWindow, joinsToday, lastJoinAt, sendsToday, sendsTodayForKind } = await import('../safety/limits.js');
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -29,7 +29,7 @@ after(() => {
   }
 });
 
-async function insertAction(action: 'JOIN' | 'SEND', createdAt: string, id = randomUUID()): Promise<string> {
+async function insertAction(action: 'JOIN' | 'SEND' | 'SEND_STATUS' | 'SEND_MESSAGE', createdAt: string, id = randomUUID()): Promise<string> {
   await db.insert(actionLog).values({ id, accountId: 'main', action, createdAt });
   return id;
 }
@@ -53,15 +53,29 @@ test('joinsInWindow counts JOIN rows inside the window and ignores SEND rows', a
   assert.equal(await joinsInWindow('main', 3 * 3_600_000), 2, '3-hour window must count both JOIN rows');
 });
 
-test('joinsToday and sendsToday count only rows from the current UTC day and only their own action', async () => {
+test('join and send counters ignore other actions and other UTC days', async () => {
   await clearTables();
   const nowIso = new Date().toISOString();
   await insertAction('JOIN', nowIso);
   await insertAction('JOIN', '2020-01-01T00:00:00.000Z');
-  await insertAction('SEND', nowIso);
+  await insertAction('SEND_STATUS', nowIso);
+  await insertAction('SEND_MESSAGE', nowIso);
+  await insertAction('SEND_STATUS', '2020-01-01T00:00:00.000Z');
 
   assert.equal(await joinsToday('main'), 1, 'the 2020 JOIN row is outside today and must not count');
-  assert.equal(await sendsToday('main'), 1, 'only the SEND row counts toward sendsToday');
+  assert.equal(await sendsToday('main'), 2, 'sendsToday counts both send kinds once from today');
+  assert.equal(await sendsTodayForKind('main', 'STATUS'), 1, 'only the status send counts toward status');
+  assert.equal(await sendsTodayForKind('main', 'MESSAGE'), 1, 'only the message send counts toward messages');
+});
+
+test('legacy kind-less SEND rows count toward both daily send budgets', async () => {
+  await clearTables();
+  const nowIso = new Date().toISOString();
+  await insertAction('SEND', nowIso);
+
+  assert.equal(await sendsTodayForKind('main', 'STATUS'), 1, 'a pre-split SEND row counts toward the status budget');
+  assert.equal(await sendsTodayForKind('main', 'MESSAGE'), 1, 'a pre-split SEND row counts toward the message budget');
+  assert.equal(await sendsToday('main'), 1, 'the total counts the legacy row once');
 });
 
 test('lastJoinAt returns the newest JOIN row createdAt', async () => {

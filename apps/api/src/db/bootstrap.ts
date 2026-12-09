@@ -39,6 +39,12 @@ async function migrateAccountScopes(): Promise<void> {
 }
 
 export async function bootstrapDatabase(): Promise<void> {
+  // WAL lets the dashboard read campaigns and groups while the sender writes
+  // progress, instead of serialising every read behind a write lock. The busy
+  // timeout makes brief overlaps wait rather than failing with SQLITE_BUSY.
+  await db.run(sql`PRAGMA journal_mode = WAL`);
+  await db.run(sql`PRAGMA busy_timeout = 5000`);
+  await db.run(sql`PRAGMA synchronous = NORMAL`);
   await db.run(sql`PRAGMA foreign_keys = ON`);
   await db.run(sql`CREATE TABLE IF NOT EXISTS admin_users (id text PRIMARY KEY NOT NULL, email text NOT NULL UNIQUE, password_hash text NOT NULL, created_at text NOT NULL, updated_at text NOT NULL)`);
   await db.run(sql`CREATE TABLE IF NOT EXISTS sessions (id text PRIMARY KEY NOT NULL, user_id text NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE, csrf_token text NOT NULL, expires_at text NOT NULL, created_at text NOT NULL)`);

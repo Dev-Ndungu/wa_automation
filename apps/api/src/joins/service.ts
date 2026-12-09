@@ -5,7 +5,7 @@ import { db } from '../db/client.js';
 import { groupInviteLinks, joinQueue, whatsappAccounts } from '../db/schema.js';
 import { deduplicateInviteLinks, extractInviteLinks } from '../scanner/extract.js';
 import { joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilDailyBudgetResets, millisecondsUntilJoinWindowOpens } from '../safety/limits.js';
-import { policyFor, type JoinPolicy } from '../onboarding/policy.js';
+import { dailyJoinGoal, policyFor, type JoinPolicy } from '../onboarding/policy.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 
 const now = () => new Date().toISOString();
@@ -139,10 +139,14 @@ export class JoinQueueService {
       .where(eq(joinQueue.accountId, this.accountId))
       .orderBy(asc(joinQueue.position), asc(joinQueue.createdAt));
     const status = this.whatsapp.getStatus();
+    const goal = dailyJoinGoal(policy, this.accountId);
+    const joinedToday = await joinsToday(this.accountId);
     return {
       connected: status.state === 'CONNECTED',
       windowOpen: millisecondsUntilJoinWindowOpens() === 0,
-      dailyLimitReached: (await joinsToday(this.accountId)) >= policy.dailyCap,
+      dailyGoal: goal,
+      joinsToday: joinedToday,
+      dailyLimitReached: joinedToday >= goal,
       estimatedNextJoinAt: await this.estimateNextJoinAt(policy),
       items,
     };
@@ -189,7 +193,9 @@ export class JoinQueueService {
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
     if (millisecondsUntilJoinWindowOpens() > 0) return;
     if (insideQuietBlocks(quietBlocks)) return;
-    if (await joinsToday(this.accountId) >= policy.dailyCap) return;
+    // The day's goal is drawn per account per East Africa day (10-20, or the
+    // policy's own range while catching up), so each day has its own ceiling.
+    if (await joinsToday(this.accountId) >= dailyJoinGoal(policy, this.accountId)) return;
 
     const next = await this.nextQueued();
     if (!next) return;
@@ -242,7 +248,7 @@ export class JoinQueueService {
     if (!(await this.nextQueued())) return null;
     if (this.whatsapp.getStatus().state !== 'CONNECTED') return null;
     const candidates: number[] = [];
-    if (await joinsToday(this.accountId) >= policy.dailyCap) {
+    if (await joinsToday(this.accountId) >= dailyJoinGoal(policy, this.accountId)) {
       candidates.push(Date.now() + millisecondsUntilDailyBudgetResets());
     }
     const windowMs = millisecondsUntilJoinWindowOpens();

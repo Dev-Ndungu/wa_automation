@@ -9,7 +9,8 @@ import type { WhatsAppManager, WhatsAppStatus } from '../whatsapp/manager.js';
 import { GROUP_STATUS_VIDEO_SUPPORTED } from '../whatsapp/group-status.js';
 import type { WASocket } from '@whiskeysockets/baileys';
 import type { GroupStatusContent } from '../whatsapp/group-status.js';
-import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, drawCampaignWarmupSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawSendGapSeconds, drawStatusGroupCooldownMs, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, millisecondsUntilSendWindowOpens, recordSend, SEND_DAILY_LIMIT, SEND_GAP, sendsToday, STATUS_GROUP_COOLDOWN } from '../safety/limits.js';
+import { CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, dailySendLimit, drawCampaignWarmupSeconds, drawFailureGapSeconds, drawGroupCooldownMs, drawGroupGraceMs, drawReconnectSettleSeconds, drawStatusGroupCooldownMs, FAILURE_GAP, GROUP_COOLDOWN, millisecondsUntilDailyBudgetResets, RECONNECT_FLAP_SECONDS, recordSend, SEND_FLOOR_SECONDS, sendsSince, sendsTodayForKind, STATUS_GROUP_COOLDOWN, type SendKind } from '../safety/limits.js';
+import { eastAfricaHourStartIso, hourlySendTarget, millisecondsUntilNextHour, millisecondsUntilSendHourOpens } from '../safety/send-plan.js';
 import { canDeliverTarget, cooldownWarnings, type CampaignSchedule, validateExplicitTargets, validateSchedule } from './policy.js';
 import { lastGroupSend, recordGroupSend, reserveGroupSend } from './group-activity.js';
 import { withDistributionLock } from './coordinator.js';
@@ -18,15 +19,37 @@ const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
 /**
+ * One hour of the send plan: how many sends the account may deliver, how far
+ * apart they are spread, and when that hour ends.
+ */
+export type HourlyPlan = {
+  /** Sends allowed in the East Africa hour containing `at`; 0 is a quiet hour. */
+  target: (accountId: string, at?: Date) => number;
+  /** Space between two sends of an hour that delivers `target` sends. */
+  spacingMs: (target: number) => number;
+  /** Milliseconds until the current hour ends, when the goal refills. */
+  resetMs: (at?: Date) => number;
+  /** ISO start of the hour the goal is counted from. */
+  startIso: () => string;
+};
+
+/**
  * Where pacing comes from while a campaign runs. Production uses the frozen
- * random draws from safety/limits.ts (DEFAULT_PACING); tests inject instant,
- * deterministic pacing here so a suite never waits out real 60-240s gaps.
+ * hourly plan and random draws (DEFAULT_PACING); tests inject instant,
+ * deterministic pacing here so a suite never waits out a real hour or gap.
  */
 export type CampaignPacing = {
   /** Account-wide floor between any two sends, applied by the serial queue. */
   minSendGapSeconds: number;
-  /** Wait before the next message in a campaign, drawn per message. */
-  sendGapSeconds: () => number;
+  /**
+   * The account's hourly send goal (see safety/send-plan.ts). One goal covers
+   * status posts and group messages together, so two campaigns cannot each
+   * spend a budget of their own. Omitted by tests, which then see only the hard
+   * floor.
+   */
+  hourlyPlan?: HourlyPlan;
+  /** Wait after a failed send, drawn per failure. */
+  failureGapSeconds: () => number;
   /** One-time wait when a campaign run starts. */
   warmupSeconds: () => number;
   /**
@@ -38,13 +61,13 @@ export type CampaignPacing = {
   /**
    * How long a campaign auto-paused on the daily send budget waits before it
    * resumes itself: in production the time until the budget refills (the next
-   * UTC midnight) and the send window is open again, whichever is later.
+   * UTC midnight) and a sending hour is open again, whichever is later.
    */
   dailyBudgetResetMs: () => number;
   /**
-   * Milliseconds until the nightly quiet hours end, or 0 while the send window
-   * is open. Production reads the real clock (06:00-23:00 EAT); tests inject 0
-   * so a suite is not blocked by the hour it happens to run at.
+   * Milliseconds until the quiet hours end, or 0 while sending hours are open.
+   * Production reads the hourly plan's bands; tests inject 0 so a suite is not
+   * blocked by the hour it happens to run at.
    */
   sendWindowDelayMs: () => number;
   /**
@@ -52,19 +75,30 @@ export type CampaignPacing = {
    * against live group membership. Tests inject 0 so every pass reconciles.
    */
   statusReconcileIntervalMs?: number;
+  /**
+   * Outages shorter than this are treated as a flap: the session comes back
+   * without a fresh quiet window, because a healthy connection was never lost.
+   */
+  reconnectFlapSeconds?: number;
 };
 
 export const DEFAULT_PACING: CampaignPacing = {
-  minSendGapSeconds: SEND_GAP.minSeconds,
-  sendGapSeconds: drawSendGapSeconds,
+  minSendGapSeconds: SEND_FLOOR_SECONDS,
+  hourlyPlan: {
+    target: (accountId, at) => hourlySendTarget(accountId, at),
+    spacingMs: (target) => 3_600_000 / target,
+    resetMs: (at) => millisecondsUntilNextHour(at),
+    startIso: () => eastAfricaHourStartIso(),
+  },
+  failureGapSeconds: drawFailureGapSeconds,
   warmupSeconds: drawCampaignWarmupSeconds,
   reconnectSettleMs: () => drawReconnectSettleSeconds() * 1_000,
-  // The budget refills at UTC midnight (03:00 EAT), inside the nightly quiet
-  // hours, so the resume waits for the send window to open as well: a resumed
-  // campaign starts delivering straight away instead of holding a claimed row
-  // until 06:00 EAT.
-  dailyBudgetResetMs: () => Math.max(millisecondsUntilDailyBudgetResets(), millisecondsUntilSendWindowOpens()),
-  sendWindowDelayMs: () => millisecondsUntilSendWindowOpens(),
+  reconnectFlapSeconds: RECONNECT_FLAP_SECONDS,
+  // The budget refills at UTC midnight (03:00 EAT) inside the quiet hours, so
+  // the resume waits for a sending hour to open as well: a resumed campaign
+  // starts delivering immediately instead of holding a claimed row until 16:00.
+  dailyBudgetResetMs: () => Math.max(millisecondsUntilDailyBudgetResets(), millisecondsUntilSendHourOpens()),
+  sendWindowDelayMs: () => millisecondsUntilSendHourOpens(),
   statusReconcileIntervalMs: 10 * 60_000,
 };
 
@@ -102,6 +136,15 @@ type PreparedImage = { dataUrl: string; image: Buffer; jpegThumbnail: Buffer; wi
 function validText(value: unknown, field: string, maxLength: number): string {
   if (typeof value !== 'string' || value.trim().length === 0 || value.trim().length > maxLength) {
     throw new Error(`${field} must be between 1 and ${maxLength} characters.`);
+  }
+  return value.trim();
+}
+
+/** Media captions may be empty (image-only campaigns), so only the upper bound applies. */
+function captionText(value: unknown, maxLength: number): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value !== 'string' || value.trim().length > maxLength) {
+    throw new Error(`text must be between 0 and ${maxLength} characters.`);
   }
   return value.trim();
 }
@@ -150,6 +193,22 @@ async function prepareCampaignImage(imageDataUrl: string): Promise<PreparedImage
     width: metadata.width,
     height: metadata.height,
   };
+}
+
+// A campaign can target thousands of groups. One INSERT per target made a
+// save take a round-trip (and a disk sync) per group; chunked multi-row
+// inserts keep large saves fast without exceeding SQLite's parameter limit.
+const TARGET_INSERT_BATCH = 50;
+
+async function insertCampaignTargets(
+  rows: Array<typeof campaignTargets.$inferInsert>,
+  options: { onConflictDoNothing?: boolean } = {},
+): Promise<void> {
+  for (let index = 0; index < rows.length; index += TARGET_INSERT_BATCH) {
+    const batch = rows.slice(index, index + TARGET_INSERT_BATCH);
+    if (options.onConflictDoNothing) await db.insert(campaignTargets).values(batch).onConflictDoNothing();
+    else await db.insert(campaignTargets).values(batch);
+  }
 }
 
 function nextRunAtForTime(time: string, from: Date, daysAhead = 0): Date {
@@ -228,6 +287,10 @@ export class CampaignService {
   // Drawn once per reconnect (see the constructor subscription) so the account
   // sits quiet on the server side while the freshly resumed session settles.
   private settleUntilMs: number | null = null;
+  private settleTimer: NodeJS.Timeout | null = null;
+  // When the current outage began, so a brief flap does not trigger a fresh
+  // quiet window on a session that never really went away.
+  private disconnectedAtMs: number | null = null;
   private lastConnectionState: WhatsAppStatus['state'] | null = null;
   // Account-level circuit breaker: consecutive send failures trip it, pausing
   // every running campaign until an operator acts (see tripCircuitBreaker).
@@ -241,10 +304,35 @@ export class CampaignService {
     // service subscribes, so the first open of the process is observed too.
     this.lastConnectionState = this.whatsapp.getStatus().state;
     this.whatsapp.subscribe((status) => {
-      if (status.state === 'CONNECTED' && this.lastConnectionState !== 'CONNECTED') {
-        const settleMs = this.pacing.reconnectSettleMs();
-        this.settleUntilMs = Date.now() + settleMs;
-        this.logger.info({ accountId, settleSeconds: Math.round(settleMs / 1_000) }, 'WhatsApp connected; sends are gated until the settle window passes');
+      if (status.state !== 'CONNECTED') {
+        // Remember when the outage started. A close that arrives during a
+        // reconnect attempt keeps the original timestamp, so the outage is
+        // measured from the real drop.
+        this.disconnectedAtMs ??= Date.now();
+      } else if (this.lastConnectionState !== 'CONNECTED') {
+        const outageMs = this.disconnectedAtMs === null ? undefined : Date.now() - this.disconnectedAtMs;
+        this.disconnectedAtMs = null;
+        // A brief flap is not a resumed session: stacking another 2–5 minutes
+        // of silence on a healthy connection only wastes sending time. A real
+        // outage still gets its full quiet window, because the session was
+        // genuinely resumed on the server side.
+        const flapMs = (this.pacing.reconnectFlapSeconds ?? RECONNECT_FLAP_SECONDS) * 1_000;
+        if (outageMs === undefined || outageMs >= flapMs) {
+          const settleMs = this.pacing.reconnectSettleMs();
+          this.settleUntilMs = Date.now() + settleMs;
+          this.logger.info({ accountId, outageSeconds: outageMs === undefined ? null : Math.round(outageMs / 1_000), settleSeconds: Math.round(settleMs / 1_000) }, 'WhatsApp connected; sends are gated until the settle window passes');
+          // Wake the workers the moment the settle window ends instead of
+          // letting the next send wait for the 60-second worker poll.
+          if (this.settleTimer) clearTimeout(this.settleTimer);
+          this.settleTimer = setTimeout(() => {
+            this.settleTimer = null;
+            this.settleUntilMs = null;
+            void this.resumeRunningWorkers();
+          }, settleMs);
+          this.settleTimer.unref?.();
+        } else {
+          this.logger.info({ accountId, outageSeconds: Math.round(outageMs / 1_000) }, 'WhatsApp reconnected after a brief flap; no settle window needed');
+        }
       }
       this.lastConnectionState = status.state;
       if (status.state === 'CONNECTED') {
@@ -266,7 +354,7 @@ export class CampaignService {
     // payload in place, so the stored media data is never re-encoded or dropped.
     if (input.updateSourceIds !== undefined) {
       const ids = await this.resolveSourceMessageIdList(input.updateSourceIds, 'updateSourceIds');
-      const text = validText(input.text, 'text', 4096);
+      const text = captionText(input.text, 4096);
       const createdAt = now();
       const { sources, hasImage } = await this.refreshCapturedSourceCaptions(ids, text);
       return { id: ids[0], preview: label, text, hasImage, createdAt, sources };
@@ -313,8 +401,11 @@ export class CampaignService {
       // Media stays exactly as stored; only the shared caption/text is refreshed.
       if (typeof content.imageDataUrl === 'string') content.caption = text;
       else if (typeof content.videoDataUrl === 'string') content.caption = text;
-      else if (typeof content.text === 'string') content.text = text;
-      else throw new Error('The stored source message is invalid.');
+      else if (typeof content.text === 'string') {
+        // Only media captions may be empty; an empty text row would send nothing.
+        if (!text) throw new Error('A text source cannot be empty; remove it or keep at least one character.');
+        content.text = text;
+      } else throw new Error('The stored source message is invalid.');
       await db.update(sourceMessages).set({ payload: JSON.stringify(content) }).where(eq(sourceMessages.id, id));
       sources.push({ id, kind: sourceKindFromPayload(row.payload), preview: row.preview });
     }
@@ -329,7 +420,7 @@ export class CampaignService {
     const ids = await this.resolveSourceMessageIdList(input.updateSourceIds, 'updateSourceIds');
     // The cap covers the existing and the new rows together.
     if (ids.length + files.length > 10) throw new Error('A campaign can contain at most 10 files.');
-    const text = validText(input.text, 'text', 4096);
+    const text = captionText(input.text, 4096);
     const { sources: existingSources, hasImage: existingHasImage } = await this.refreshCapturedSourceCaptions(ids, text);
     const captured = await this.captureManualFiles(text, label, files);
     return { id: ids[0], preview: label, text, hasImage: existingHasImage || captured.hasImage, createdAt: captured.createdAt, sources: [...existingSources, ...captured.sources] };
@@ -438,14 +529,22 @@ export class CampaignService {
 
   /** A group status is one text or caption of at most 1,024 characters; video is gated by the spike. */
   private async assertStatusSources(ids: string[], sourceAccountId: string): Promise<void> {
-    const rows = await db.select({ payload: sourceMessages.payload }).from(sourceMessages)
+    // Validate in SQL instead of parsing each stored payload: a media payload
+    // carries megabytes of base64 after the fields checked here, so loading and
+    // JSON-parsing it made every status save slower for no benefit.
+    const valid = sql<number>`case when json_valid(${sourceMessages.payload}) then 1 else 0 end`;
+    const rows = await db.select({
+      textLength: sql<number>`case when ${valid} = 1 then length(coalesce(json_extract(${sourceMessages.payload}, '$.text'), '')) else 0 end`,
+      captionLength: sql<number>`case when ${valid} = 1 then length(coalesce(json_extract(${sourceMessages.payload}, '$.caption'), '')) else 0 end`,
+      hasText: sql<number>`case when ${valid} = 1 and json_type(${sourceMessages.payload}, '$.text') = 'text' then 1 else 0 end`,
+      hasVideo: sql<number>`case when ${valid} = 1 and json_type(${sourceMessages.payload}, '$.videoDataUrl') = 'text' then 1 else 0 end`,
+    }).from(sourceMessages)
       .where(and(eq(sourceMessages.accountId, sourceAccountId), inArray(sourceMessages.id, ids)));
     if (rows.length !== ids.length) throw new Error('The selected manual source message was not found.');
     for (const row of rows) {
-      const content = JSON.parse(row.payload) as { text?: unknown; caption?: unknown; videoDataUrl?: unknown };
-      const text = typeof content.text === 'string' ? content.text : typeof content.caption === 'string' ? content.caption : '';
-      if (text.length > 1024) throw new Error('A group status can contain at most 1024 characters.');
-      if (typeof content.videoDataUrl === 'string' && !GROUP_STATUS_VIDEO_SUPPORTED) {
+      const length = row.hasText ? row.textLength : row.captionLength;
+      if (length > 1024) throw new Error('A group status can contain at most 1024 characters.');
+      if (row.hasVideo && !GROUP_STATUS_VIDEO_SUPPORTED) {
         throw new Error('Group-status video is not supported yet; use text or an image.');
       }
     }
@@ -518,10 +617,10 @@ export class CampaignService {
     for (const [position, sourceId] of plan.sourceIds.entries()) {
       await db.insert(campaignSources).values({ id: randomUUID(), campaignId: id, sourceMessageId: sourceId, position, createdAt });
     }
-    for (const [position, jid] of groupJids.entries()) {
+    const targetRows: Array<typeof campaignTargets.$inferInsert> = groupJids.map((jid, position) => {
       const group = byJid.get(jid)!;
-      await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
-    }
+      return { id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 };
+    });
     // Groups nobody in the split is a member of wait in UNCOVERED until an
     // account joins them and a rebalance promotes them.
     const uncoveredJids = options.uncoveredJids ?? [];
@@ -530,13 +629,14 @@ export class CampaignService {
         .where(inArray(groups.whatsappGroupJid, uncoveredJids));
       const nameByJid = new Map(known.map((row) => [row.jid, row.name]));
       for (const [offset, jid] of uncoveredJids.entries()) {
-        await db.insert(campaignTargets).values({
+        targetRows.push({
           id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameByJid.get(jid) ?? jid,
           position: groupJids.length + offset, status: 'UNCOVERED', scheduledAt: null, sentAt: null,
           errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
         });
       }
     }
+    await insertCampaignTargets(targetRows);
     return { ...(await this.get(id)), warnings: cooldownWarnings(selectedGroups) };
   }
 
@@ -549,8 +649,10 @@ export class CampaignService {
     const rows = await db.select().from(campaigns).where(eq(campaigns.accountId, this.accountId)).orderBy(asc(campaigns.createdAt));
     if (rows.length === 0) return [];
     const ids = rows.map((campaign) => campaign.id);
+    // CANCELLED rows are removed targets kept only so a later re-add can reuse
+    // them; they must not inflate the card's group count or "waiting" progress.
     const targetRows = await db.select().from(campaignTargets)
-      .where(inArray(campaignTargets.campaignId, ids))
+      .where(and(inArray(campaignTargets.campaignId, ids), ne(campaignTargets.status, 'CANCELLED')))
       .orderBy(asc(campaignTargets.campaignId), asc(campaignTargets.position));
     // One query for every source row instead of one campaign detail query per
     // campaign, and only a payload prefix instead of the megabytes of base64
@@ -617,7 +719,11 @@ export class CampaignService {
     // A distributed campaign's source messages stay owned by the account that
     // captured them, even when a different account sends this shard.
     const sourceAccountId = campaign.sourceAccountId ?? this.accountId;
-    const targets = await db.select().from(campaignTargets).where(eq(campaignTargets.campaignId, id)).orderBy(asc(campaignTargets.position));
+    // Removed (CANCELLED) rows stay in the database for re-adds but are not
+    // part of the campaign's current target list.
+    const targets = await db.select().from(campaignTargets)
+      .where(and(eq(campaignTargets.campaignId, id), ne(campaignTargets.status, 'CANCELLED')))
+      .orderBy(asc(campaignTargets.position));
     // Read only a payload prefix plus the JSON text fields: selecting the full
     // payload pulled megabytes of base64 into Node for every campaign load.
     const sourceFields = {
@@ -718,8 +824,14 @@ export class CampaignService {
     return this.updateFromPlan(id, plan, plan.groupJids);
   }
 
-  /** Apply a validated plan to one campaign row (a shard when distributed). */
+  /** Apply a validated plan and return the refreshed campaign detail. */
   public async updateFromPlan(id: string, plan: CampaignPlan, groupJids: string[], sourceAccountId?: string, uncoveredJids: string[] = []) {
+    await this.applyPlan(id, plan, groupJids, sourceAccountId, uncoveredJids);
+    return this.get(id);
+  }
+
+  /** Apply a validated plan to one campaign row (a shard when distributed). */
+  public async applyPlan(id: string, plan: CampaignPlan, groupJids: string[], sourceAccountId?: string, uncoveredJids: string[] = []) {
     const campaign = await this.requireStatus(id, ['DRAFT', 'QUEUED', 'RUNNING', 'PAUSED', 'COMPLETED', 'STOPPED']);
     if (plan.deliveryMode !== campaign.deliveryMode) {
       throw new Error('A campaign cannot change its delivery mode; create a new campaign instead.');
@@ -761,7 +873,10 @@ export class CampaignService {
       for (const target of existingTargets) {
         const name = nameFor(target.groupJid);
         if (!selected.has(target.groupJid)) {
-          if (target.status === 'QUEUED' || target.status === 'WAITING' || target.status === 'UNCOVERED') {
+          // FAILED rows count as unsent: leaving them FAILED would resurrect
+          // the group on the next run and re-select it when this campaign is
+          // edited again, so a removal would never stick.
+          if (target.status === 'QUEUED' || target.status === 'WAITING' || target.status === 'UNCOVERED' || target.status === 'FAILED') {
             await db.update(campaignTargets).set({ status: 'CANCELLED', errorMessage: 'Removed during a live campaign edit.' }).where(eq(campaignTargets.id, target.id));
           }
           continue;
@@ -784,21 +899,23 @@ export class CampaignService {
       }
       const known = new Set(existingTargets.map((target) => target.groupJid));
       let position = (existingTargets.at(-1)?.position ?? -1) + 1;
+      const inserted: Array<typeof campaignTargets.$inferInsert> = [];
       for (const jid of groupJids) {
         if (known.has(jid)) continue;
         const group = byJid.get(jid)!;
-        await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, errorMessage: null, attemptCount: 0 });
+        inserted.push({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: nextRunAt, sentAt: null, errorMessage: null, attemptCount: 0 });
         position += 1;
       }
       for (const jid of uncovered) {
         if (known.has(jid)) continue;
-        await db.insert(campaignTargets).values({
+        inserted.push({
           id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameFor(jid), position,
           status: 'UNCOVERED', scheduledAt: null, sentAt: null,
           errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
         });
         position += 1;
       }
+      await insertCampaignTargets(inserted);
       this.wakeWorker(id);
       this.runWorker(id);
     } else {
@@ -812,23 +929,24 @@ export class CampaignService {
         .from(campaignTargets).where(eq(campaignTargets.campaignId, id));
       const kept = new Set(retained.map((row) => row.groupJid));
       let position = retained.reduce((max, row) => Math.max(max, row.position), -1) + 1;
+      const inserted: Array<typeof campaignTargets.$inferInsert> = [];
       for (const jid of groupJids) {
         if (kept.has(jid)) continue;
         const group = byJid.get(jid)!;
-        await db.insert(campaignTargets).values({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
+        inserted.push({ id: randomUUID(), campaignId: id, groupJid: jid, groupName: group.name, position, status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0 });
         position += 1;
       }
       for (const jid of uncovered) {
         if (kept.has(jid)) continue;
-        await db.insert(campaignTargets).values({
+        inserted.push({
           id: randomUUID(), campaignId: id, groupJid: jid, groupName: nameFor(jid), position,
           status: 'UNCOVERED', scheduledAt: null, sentAt: null,
           errorMessage: 'Waiting for an account that is a member of this group.', attemptCount: 0,
         });
         position += 1;
       }
+      await insertCampaignTargets(inserted);
     }
-    return this.get(id);
   }
 
   public async pause(id: string) {
@@ -988,13 +1106,15 @@ export class CampaignService {
       const groupsToAdd = await db.select({ jid: groups.whatsappGroupJid, name: groups.name }).from(groups)
         .where(and(eq(groups.accountId, this.accountId), eq(groups.isExcluded, false), inArray(groups.whatsappGroupJid, missingJids)));
       let position = existing.reduce((max, target) => Math.max(max, target.position), -1) + 1;
+      const inserted: Array<typeof campaignTargets.$inferInsert> = [];
       for (const group of groupsToAdd) {
-        await db.insert(campaignTargets).values({
+        inserted.push({
           id: randomUUID(), campaignId, groupJid: group.jid, groupName: group.name, position,
           status: 'QUEUED', scheduledAt: null, sentAt: null, errorMessage: null, attemptCount: 0,
-        }).onConflictDoNothing();
+        });
         position += 1;
       }
+      await insertCampaignTargets(inserted, { onConflictDoNothing: true });
     }
     const staleIds = existing
       .filter((target) => !live.has(target.groupJid) && (target.status === 'QUEUED' || target.status === 'WAITING' || target.status === 'FAILED'))
@@ -1079,8 +1199,8 @@ export class CampaignService {
         }
       }
       // Pacing, budgets, grace and cooldown are frozen in safety/limits.ts and
-      // drawn fresh from random ranges on every use — nothing here is loaded
-      // from the database or configurable.
+      // safety/send-plan.ts and drawn fresh from random ranges on every use —
+      // nothing here is loaded from the database or configurable.
       // A campaign survives an offline period; it does not turn queued rows into failures merely
       // because the local WhatsApp client has not reconnected yet.
       if (this.whatsapp.getStatus().state !== 'CONNECTED') return;
@@ -1134,6 +1254,15 @@ export class CampaignService {
         return;
       }
       if (!canDeliverTarget(target.status)) continue;
+      // The hourly goal is account-wide, so the wait belongs here: after a
+      // deliverable target is found (so a campaign with nothing left still
+      // completes at once) but before it is claimed (so a spent hour never
+      // leaves a row sitting in SENDING).
+      const quietMs = await this.quietRemainingMs();
+      if (quietMs > 0) {
+        await this.waitForWorkerWakeup(id, Math.min(quietMs, 60_000));
+        continue;
+      }
       // A group may be excluded after a campaign was created. Respect that
       // preference at the moment of delivery as well as at campaign creation.
       const [recipient] = await db.select({ isExcluded: groups.isExcluded, joinedAt: groups.joinedAt, lastCampaignSentAt: groups.lastCampaignSentAt, lastStatusSentAt: groups.lastStatusSentAt, communityParentJid: groups.communityParentJid }).from(groups).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, target.groupJid))).limit(1);
@@ -1185,10 +1314,13 @@ export class CampaignService {
           .where(eq(campaignTargets.id, target.id));
         continue;
       }
-      // Enforce the daily send budget before the row is claimed, so a paused
-      // campaign never leaves a target stuck in SENDING forever.
-      if (await sendsToday(this.accountId) >= SEND_DAILY_LIMIT) {
-        await this.pauseForDailyBudget(id);
+      // Enforce the kind-specific daily budget before the row is claimed, so a
+      // paused campaign never leaves a target stuck in SENDING forever. A
+      // Community fallback is an ordinary group message, not a status, so it
+      // draws from the message budget.
+      const budgetKind: SendKind = statusMode && !fallbackMessage ? 'STATUS' : 'MESSAGE';
+      if (await sendsTodayForKind(this.accountId, budgetKind) >= dailySendLimit(budgetKind)) {
+        await this.pauseForDailyBudget(id, budgetKind);
         return;
       }
       // Claim only a still-pending row: a rebalance may have moved or removed
@@ -1253,26 +1385,26 @@ export class CampaignService {
         if (!socket || this.whatsapp.getStatus().state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
         if (statusMode) {
           // One status per group per pass, picked from the source pool. The
-          // serial queue enforces the account-wide minimum gap; the random wait
-          // below adds the same per-message pacing as a normal campaign.
+          // serial queue owns all pacing: the hourly goal spreads this send
+          // and every other one across the hour, and the account-wide floor
+          // keeps two campaigns from landing together.
           const source = sources[Math.floor(Math.random() * sources.length)];
           const content = await this.statusContentFromPayload(source.payload);
           const sent = await this.enqueueAccountSend(async () => {
             if (fallbackMessage) await this.sendFallbackMessage(socket, target.groupJid, content);
             else await this.whatsapp.sendGroupStatus(target.groupJid, content);
-          }, this.pacing.minSendGapSeconds * 1_000, id);
+          }, this.pacing.minSendGapSeconds * 1_000, id, budgetKind);
           if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
-          await wait(this.pacing.sendGapSeconds() * 1_000);
         } else {
           for (const source of sources) {
             // Enforce the daily send budget per message. A campaign that hits the
             // limit mid-file pauses itself so nothing further goes out until the
             // daily budget resets (UTC midnight) and the campaign is resumed. The
             // target is released back to QUEUED, never left SENDING.
-            if (await sendsToday(this.accountId) >= SEND_DAILY_LIMIT) {
-              await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: 'Daily send budget reached; queued for the next run.' })
+            if (await sendsTodayForKind(this.accountId, 'MESSAGE') >= dailySendLimit('MESSAGE')) {
+              await db.update(campaignTargets).set({ status: 'QUEUED', errorMessage: 'Daily message budget reached; queued for the next run.' })
                 .where(eq(campaignTargets.id, target.id));
-              await this.pauseForDailyBudget(id);
+              await this.pauseForDailyBudget(id, 'MESSAGE');
               return;
             }
             const content: unknown = JSON.parse(source.payload);
@@ -1293,7 +1425,7 @@ export class CampaignService {
                   width: image.width,
                   height: image.height,
                 });
-              }, this.pacing.minSendGapSeconds * 1_000, id);
+              }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
               if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
             } else if (typeof sourceContent.videoDataUrl === 'string' && typeof sourceContent.caption === 'string') {
               const encoded = sourceContent.videoDataUrl.slice(sourceContent.videoDataUrl.indexOf(',') + 1);
@@ -1304,20 +1436,17 @@ export class CampaignService {
               // is omitted (see Utils/messages.js: requiresThumbnailComputation).
               const sent = await this.enqueueAccountSend(async () => {
                 await socket.sendMessage(target.groupJid, { video, caption, mimetype: 'video/mp4' });
-              }, this.pacing.minSendGapSeconds * 1_000, id);
+              }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
               if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
             } else if (typeof sourceContent.text === 'string') {
               const text = sourceContent.text;
               const sent = await this.enqueueAccountSend(async () => {
                 await socket.sendMessage(target.groupJid, { text });
-              }, this.pacing.minSendGapSeconds * 1_000, id);
+              }, this.pacing.minSendGapSeconds * 1_000, id, 'MESSAGE');
               if (!sent) { await this.releaseInterruptedTarget(id, target.id); return; }
             } else throw new Error('The stored source message is invalid.');
-            // A fresh random gap after every file delivered, so a group's files
-            // are paced like consecutive sends across the whole account. The
-            // serial queue above already guarantees the minimum spacing; this
-            // wait adds the randomized delay on top.
-            await wait(this.pacing.sendGapSeconds() * 1_000);
+            // No wait here: every file is its own accounted send, so the queue
+            // spaces a group's files exactly like any other consecutive sends.
           }
         }
         const sentAt = now();
@@ -1348,7 +1477,7 @@ export class CampaignService {
         // (a dead connection, a restricted account) pauses the campaigns.
         this.consecutiveSendFailures += 1;
         if (this.consecutiveSendFailures >= CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) await this.tripCircuitBreaker();
-        await wait(this.pacing.sendGapSeconds() * 1_000);
+        await wait(this.pacing.failureGapSeconds() * 1_000);
       } finally {
         this.inFlightTargets.delete(target.id);
       }
@@ -1356,19 +1485,31 @@ export class CampaignService {
   }
 
   /**
-   * Serialize one message send on the account-wide queue. The minimum-gap wait
-   * is computed when the item reaches the head of the queue, so two campaigns
-   * racing to send cannot both wait out the gap and then fire together: each
-   * consecutive account send ends up at least minSendGapSeconds apart. Random
-   * pacing between messages happens in the worker; this queue only enforces
-   * the hard floor. A reconnect settle window, when one is active, gates every
-   * send on top of the gap (it only ever delays the first send after a
-   * reconnect, because it has expired by the time any later send runs).
-   * A send that throws rejects the returned promise (the caller marks the
-   * target FAILED) without breaking the queue for later sends.
+   * Serialize one message send on the account-wide queue. The queue is the only
+   * place pacing is applied, which is what makes status posts and group
+   * messages share one budget:
+   *
+   * - the hourly goal (safety/send-plan.ts) spaces that hour's sends across
+   *   the hour, with a fresh jitter per send, so the gap between two sends is
+   *   never the same twice;
+   * - once the goal is spent, the send is refused (false) and the caller
+   *   releases its target, so nothing sits claimed in SENDING for an hour;
+   * - a hard floor keeps a send that fell behind the plan from catching up in
+   *   a burst;
+   * - a reconnect settle window, when one is active, gates the first send
+   *   after a reconnect.
+   *
+   * The gap is measured when the item reaches the head of the queue, so two
+   * campaigns racing to send cannot both wait out the gap and then fire
+   * together. A send that throws rejects the returned promise (the caller
+   * marks the target FAILED) without breaking the queue for later sends.
    */
-  private enqueueAccountSend(send: () => Promise<void>, minGapMs: number, campaignId: string): Promise<boolean> {
+  private enqueueAccountSend(send: () => Promise<void>, minGapMs: number, campaignId: string, kind: SendKind): Promise<boolean> {
     const next = this.accountSendQueue.then(async () => {
+      const plan = this.pacing.hourlyPlan;
+      // Drawn once per send rather than per loop iteration: redrawing the
+      // jitter every minute would let the floor wander while the send waits.
+      const jitter = 0.75 + Math.random() * 0.5;
       while (true) {
         const [campaign] = await db.select({ status: campaigns.status }).from(campaigns)
           .where(and(eq(campaigns.id, campaignId), eq(campaigns.accountId, this.accountId))).limit(1);
@@ -1376,23 +1517,53 @@ export class CampaignService {
         const nowMs = Date.now();
         const windowDelayMs = this.pacing.sendWindowDelayMs();
         const settleRemainingMs = this.settleUntilMs === null ? 0 : this.settleUntilMs - nowMs;
-        const gapRemainingMs = minGapMs - (nowMs - this.lastSendAtMs);
+        const gapRemainingMs = this.sendFloorMs(plan, minGapMs, jitter) - (nowMs - this.lastSendAtMs);
         const remaining = windowDelayMs > 0 ? windowDelayMs : Math.max(settleRemainingMs, gapRemainingMs);
         if (remaining > 0) {
           await wait(Math.min(remaining, 60_000));
           continue;
         }
-        // Recheck the time boundary immediately before sending in case a wait
-        // or database read crossed 23:00 EAT.
+        // Recheck the boundary immediately before sending: a wait or database
+        // read may have crossed a quiet hour.
         if (this.pacing.sendWindowDelayMs() > 0) continue;
+        // Another send may have spent the hour's goal while this one waited
+        // for the floor, so the count is re-read against the goal itself.
+        if (plan && await sendsSince(this.accountId, plan.startIso()) >= plan.target(this.accountId, new Date())) return false;
         await send();
         this.lastSendAtMs = Date.now();
-        await recordSend(this.accountId);
+        await recordSend(this.accountId, kind);
         return true;
       }
     });
     this.accountSendQueue = next.then(() => undefined, () => undefined);
     return next;
+  }
+
+  /**
+   * Hard floor between two account sends: the caller's minimum, or the space
+   * the hour's goal wants between its sends when that is wider. Jitter is drawn
+   * once per send, so no two gaps match.
+   */
+  private sendFloorMs(plan: HourlyPlan | undefined, minGapMs: number, jitter: number): number {
+    if (!plan) return minGapMs;
+    const target = plan.target(this.accountId, new Date());
+    return target > 0 ? Math.max(minGapMs, plan.spacingMs(target) * jitter) : minGapMs;
+  }
+
+  /**
+   * Milliseconds the account must stay quiet before another send may happen,
+   * or 0 when one may go out now. The hourly plan decides both halves: outside
+   * a sending hour nothing may go out, and once the hour's goal is delivered
+   * the account waits for the next hour to start.
+   */
+  private async quietRemainingMs(at = new Date()): Promise<number> {
+    const windowDelayMs = this.pacing.sendWindowDelayMs();
+    if (windowDelayMs > 0) return windowDelayMs;
+    const plan = this.pacing.hourlyPlan;
+    if (!plan) return 0;
+    const delivered = await sendsSince(this.accountId, plan.startIso());
+    if (delivered < plan.target(this.accountId, at)) return 0;
+    return Math.max(1, plan.resetMs(at));
   }
 
   private async releaseInterruptedTarget(campaignId: string, targetId: string): Promise<void> {
@@ -1405,20 +1576,23 @@ export class CampaignService {
   }
 
   /**
-   * Pause a campaign because the account-wide daily send budget is spent. The
-   * pause is durable (status + pauseReason) so a restart cannot silently
-   * resume it, and the worker is woken so the pause takes effect immediately.
+   * Pause a campaign because its kind's account-wide daily send budget is
+   * spent. The pause is durable (status + pauseReason) so a restart cannot
+   * silently resume it, and the worker is woken so it takes effect immediately.
    *
    * Unlike the circuit breaker, this pause is self-clearing: auto_resume_at
    * records when the budget refills (the next UTC midnight) and a timer resumes
    * the campaign then, so a new day needs no operator action. The column is the
-   * durable part — the timer is only this process's copy of it.
+   * durable part — the timer is only this process's copy of it. Both budgets
+   * refill at the same instant, so the exact kind only affects the message.
    */
-  private async pauseForDailyBudget(id: string): Promise<void> {
+  private async pauseForDailyBudget(id: string, kind: SendKind): Promise<void> {
+    const limit = dailySendLimit(kind);
+    const label = kind === 'STATUS' ? 'status post' : 'message';
     const resumeAt = new Date(Date.now() + this.pacing.dailyBudgetResetMs()).toISOString();
     await db.update(campaigns).set({
       status: 'PAUSED',
-      pauseReason: `Daily send limit reached (${SEND_DAILY_LIMIT} messages). Sending resumes automatically when the budget resets at UTC midnight — no need to resume by hand.`,
+      pauseReason: `Daily ${label} limit reached (${limit}). Sending resumes automatically when the budget resets at UTC midnight — no need to resume by hand.`,
       autoResumeAt: resumeAt,
     }).where(eq(campaigns.id, id));
     await db.insert(operationalLogs).values({ id: randomUUID(), level: 'warn', event: 'campaign.auto_paused', details: JSON.stringify({ campaignId: id, reason: 'daily_budget', autoResumeAt: resumeAt }), createdAt: now() });
@@ -1459,7 +1633,7 @@ export class CampaignService {
    * which is what keeps the circuit-breaker pause an operator-only recovery.
    */
   private async applyAutoResume(id: string): Promise<void> {
-    const [campaign] = await db.select({ status: campaigns.status, autoResumeAt: campaigns.autoResumeAt })
+    const [campaign] = await db.select({ status: campaigns.status, autoResumeAt: campaigns.autoResumeAt, deliveryMode: campaigns.deliveryMode })
       .from(campaigns).where(and(eq(campaigns.id, id), eq(campaigns.accountId, this.accountId))).limit(1);
     if (!campaign || campaign.status !== 'PAUSED' || !campaign.autoResumeAt) {
       this.clearAutoResumeTimer(id);
@@ -1469,7 +1643,11 @@ export class CampaignService {
       this.armAutoResume(id, campaign.autoResumeAt);
       return;
     }
-    if (await sendsToday(this.accountId) >= SEND_DAILY_LIMIT) {
+    // Both budgets refill at the same UTC midnight. A status campaign that hit
+    // the message budget (Community fallback) is therefore unblocked at the
+    // same instant as one that hit the status budget.
+    const budgetKind: SendKind = campaign.deliveryMode === 'GROUP_STATUS' ? 'STATUS' : 'MESSAGE';
+    if (await sendsTodayForKind(this.accountId, budgetKind) >= dailySendLimit(budgetKind)) {
       // The budget is still spent (a clock change, or sends from elsewhere on
       // the account): wait out the next window rather than resuming into an
       // immediate re-pause.
@@ -1540,12 +1718,18 @@ export class CampaignService {
     return campaign;
   }
 
+  /**
+   * Sleep until the worker is woken or the wait elapses. The timer is unref'd:
+   * a campaign parked on a quiet hour must never hold the process open on its
+   * own, exactly like the settle and auto-resume timers.
+   */
   private async waitForWorkerWakeup(id: string, milliseconds: number): Promise<void> {
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         this.workerWakeups.delete(id);
         resolve();
       }, milliseconds);
+      timer.unref?.();
       this.workerWakeups.set(id, () => {
         clearTimeout(timer);
         this.workerWakeups.delete(id);

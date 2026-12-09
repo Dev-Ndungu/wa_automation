@@ -63,7 +63,7 @@ export function linkRoutes(accounts: AccountService) {
       }
       let groupJid: string;
       try {
-        // A manual click still uses the manual 5/day, 1-per-5h limits, but
+        // A manual click still uses the manual 10/day, 2-per-3h limits, but
         // never lands inside a drawn quiet block.
         const manualPolicy = { ...policyFor('STEADY', true), gapSeconds: { min: 0, max: 0 } };
         groupJid = await account.whatsapp.joinGroup(link.inviteCode, manualPolicy, onboarding?.quietBlocks ?? []);

@@ -9,13 +9,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { copyFile, cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq, gte, inArray } from 'drizzle-orm';
 import { db } from '../db/client.js';
-import { groups, whatsappAccounts } from '../db/schema.js';
+import { groups, operationalLogs, whatsappAccounts } from '../db/schema.js';
 import { config } from '../config.js';
 import { ScannerService } from '../scanner/service.js';
 import { drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, JOIN_PACING, joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilJoinWindowOpens, recordJoin, RECONNECT_BACKOFF_TIERS } from '../safety/limits.js';
-import type { JoinPolicy } from '../onboarding/policy.js';
+import { dailyJoinGoal, type JoinPolicy } from '../onboarding/policy.js';
 import { insideQuietBlocks, millisecondsUntilQuietBlockEnds, type QuietBlock } from '../joins/service.js';
 
 export type WhatsAppStatus = {
@@ -24,6 +24,11 @@ export type WhatsAppStatus = {
   lastConnectedAt: string | null;
   qrDataUrl: string | null;
   error: string | null;
+  // Availability, so an operator can tell "sending slowly" from "not connected".
+  connectedSince: string | null;
+  lastDisconnectAt: string | null;
+  offlineTodaySeconds: number;
+  reconnectAttempt: number;
 };
 
 const now = () => new Date().toISOString();
@@ -70,7 +75,10 @@ export class WhatsAppManager {
   // the anti-restriction reconnect ladder on a session that never existed.
   private qrWasShown = false;
   private requestedDisconnect = false;
-  private status: WhatsAppStatus = { state: 'DISCONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null };
+  private status: WhatsAppStatus = {
+    state: 'DISCONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null,
+    connectedSince: null, lastDisconnectAt: null, offlineTodaySeconds: 0, reconnectAttempt: 0,
+  };
   private listeners = new Set<(status: WhatsAppStatus) => void>();
   private groupJoinListeners = new Set<(group: { jid: string; name: string }) => void | Promise<void>>();
   private readonly authDir: string;
@@ -89,6 +97,13 @@ export class WhatsAppManager {
   private authCredentialFileNames: string[] | null = null;
   // Serializes manual join attempts so pacing limits always hold across them.
   private joinQueue: Promise<void> = Promise.resolve();
+  // Availability accounting: how long this process has seen the account offline
+  // today (UTC, matching the daily send budgets) and when the current outage began.
+  private offlineMsToday = 0;
+  private offlineDayKey = new Date().toISOString().slice(0, 10);
+  private disconnectedAtMs: number | null = null;
+  // Outage events are logged so "offline today" survives a restart.
+  private offlineLogChain: Promise<void> = Promise.resolve();
 
   public constructor(private readonly logger: FastifyBaseLogger, private readonly scanner: ScannerService, authDir = config.WHATSAPP_AUTH_DIR, private readonly accountId = 'main') {
     this.authDir = authDir;
@@ -96,7 +111,9 @@ export class WhatsAppManager {
     this.legacyAuthBackupDir = accountId === 'main' ? resolve(dirname(config.DATABASE_PATH), 'whatsapp-auth-backup') : null;
   }
 
-  public getStatus(): WhatsAppStatus { return { ...this.status }; }
+  public getStatus(): WhatsAppStatus {
+    return { ...this.status, offlineTodaySeconds: this.processOfflineSecondsToday() };
+  }
   public getSocket(): WASocket | null { return this.socket; }
   public subscribe(listener: (status: WhatsAppStatus) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   public subscribeGroupJoined(listener: (group: { jid: string; name: string }) => void | Promise<void>): () => void {
@@ -174,6 +191,85 @@ export class WhatsAppManager {
   private setStatus(next: Partial<WhatsAppStatus>) {
     this.status = { ...this.status, ...next };
     for (const listener of this.listeners) listener(this.getStatus());
+  }
+
+  /**
+   * This process's own offline tally for the current UTC day: the accumulator
+   * is rolled over at the day boundary, and a still-open outage is counted up
+   * to now. It is a best-effort figure for synchronous callers; the status
+   * endpoint uses offlineSecondsToday(), which also covers outages that
+   * happened before this process started.
+   */
+  private processOfflineSecondsToday(): number {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    if (dayKey !== this.offlineDayKey) {
+      this.offlineDayKey = dayKey;
+      this.offlineMsToday = 0;
+    }
+    const openMs = this.disconnectedAtMs === null ? 0 : Math.max(0, Date.now() - this.disconnectedAtMs);
+    return Math.round((this.offlineMsToday + openMs) / 1_000);
+  }
+
+  /** Start (or keep) the outage clock; repeated closes in one outage must not double-count. */
+  private markDisconnected(): void {
+    if (this.disconnectedAtMs !== null) return;
+    this.disconnectedAtMs = Date.now();
+    this.logAvailability('whatsapp.disconnected');
+  }
+
+  /** Close the outage clock and fold its duration into today's offline total. */
+  private markConnected(): void {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    if (dayKey !== this.offlineDayKey) {
+      this.offlineDayKey = dayKey;
+      this.offlineMsToday = 0;
+    }
+    if (this.disconnectedAtMs !== null) {
+      this.offlineMsToday += Math.max(0, Date.now() - this.disconnectedAtMs);
+      this.disconnectedAtMs = null;
+      this.logAvailability('whatsapp.connected');
+    }
+  }
+
+  /** Write an availability event; a logging failure must never break the connection. */
+  private logAvailability(event: 'whatsapp.disconnected' | 'whatsapp.connected'): void {
+    const at = new Date().toISOString();
+    const entry = { id: randomUUID(), level: 'info' as const, event, details: JSON.stringify({ accountId: this.accountId }), createdAt: at };
+    this.offlineLogChain = this.offlineLogChain
+      .then(() => db.insert(operationalLogs).values(entry))
+      .then(() => undefined, (error: unknown) => {
+        this.logger.warn({ err: error, accountId: this.accountId }, 'Unable to record an availability event');
+      });
+  }
+
+  /**
+   * Authoritative offline seconds for today, derived from the logged
+   * availability events so it survives restarts (including an outage that
+   * started or ended before this process did) and counts any open outage up to
+   * now. The in-memory figure in getStatus is only a fallback for callers that
+   * cannot await.
+   */
+  public async offlineSecondsToday(): Promise<number> {
+    const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+    const rows = await db.select({ event: operationalLogs.event, createdAt: operationalLogs.createdAt })
+      .from(operationalLogs)
+      .where(and(
+        gte(operationalLogs.createdAt, dayStart),
+        eq(operationalLogs.details, JSON.stringify({ accountId: this.accountId })),
+        inArray(operationalLogs.event, ['whatsapp.disconnected', 'whatsapp.connected']),
+      ))
+      .orderBy(asc(operationalLogs.createdAt));
+    let openMs: number | null = null;
+    let totalMs = 0;
+    for (const row of rows) {
+      if (row.event === 'whatsapp.disconnected') { openMs ??= Date.parse(row.createdAt); continue; }
+      if (openMs !== null) {
+        totalMs += Math.max(0, Date.parse(row.createdAt) - openMs);
+        openMs = null;
+      }
+    }
+    if (openMs !== null) totalMs += Math.max(0, Date.now() - openMs);
+    return Math.round(totalMs / 1_000);
   }
 
   public async start(): Promise<void> {
@@ -262,7 +358,8 @@ export class WhatsAppManager {
       // tight loop: the same backoff ladder as a dropped connection applies.
       this.socket = null;
       this.logger.error({ err: error }, 'Unable to open the WhatsApp connection');
-      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Could not open WhatsApp. Check the internet connection, then press Link WhatsApp.' });
+      this.markDisconnected();
+      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Could not open WhatsApp. Check the internet connection; automatic reconnection keeps retrying.' });
       if (!this.requestedDisconnect) this.scheduleReconnect();
     }
   }
@@ -282,7 +379,8 @@ export class WhatsAppManager {
         // The fresh pairing completed: backup restoration is allowed again.
         this.skipRestoreNextConnect = false;
         const phone = socket.user?.id?.split(':')[0] ?? null;
-        this.setStatus({ state: 'CONNECTED', phone, lastConnectedAt: now(), qrDataUrl: null, error: null });
+        this.markConnected();
+        this.setStatus({ state: 'CONNECTED', phone, lastConnectedAt: now(), connectedSince: now(), qrDataUrl: null, error: null, reconnectAttempt: 0 });
         this.logger.info({ phone }, 'WhatsApp connected');
         try {
           if (phone) await db.update(whatsappAccounts).set({ phone, updatedAt: now() }).where(eq(whatsappAccounts.id, this.accountId));
@@ -301,6 +399,8 @@ export class WhatsAppManager {
         const code = (update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
         const loggedOut = code === DisconnectReason.loggedOut;
         this.socket = null;
+        this.markDisconnected();
+        this.setStatus({ lastDisconnectAt: now() });
         if (this.requestedDisconnect) {
           this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null });
           return;
@@ -322,9 +422,9 @@ export class WhatsAppManager {
         }
         // The socket only ever showed a pairing QR: the server-issued refs ran
         // out before anyone scanned. That is not a failing session and must
-        // not escalate the reconnect ladder (or stop it after a few rounds).
-        // Regenerate a fresh QR after a short pause and keep doing so until
-        // the phone actually scans one — an on-screen QR is then always live.
+        // not escalate the reconnect ladder. Regenerate a fresh QR after a
+        // short pause and keep doing so until the phone actually scans one — an
+        // on-screen QR is then always live.
         if (this.qrWasShown) {
           this.qrWasShown = false;
           this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'The QR expired before it was scanned. A fresh one is being generated.' });
@@ -340,20 +440,21 @@ export class WhatsAppManager {
   }
 
   /**
-   * Escalate the wait with every consecutive unrequested close (frozen tiers,
-   * see safety/limits.ts) so a rejected or restricted session is never
-   * hammered by automatic reconnect attempts.
+   * Wait longer with every consecutive unrequested close (frozen tiers, see
+   * safety/limits.ts) and then hold at the slowest tier. Automatic reconnection
+   * never gives up on a transient drop — one attempt every 5–15 minutes cannot
+   * hammer a server, and abandoning the session is what used to leave the
+   * account offline for hours. Sessions WhatsApp actually rejected are stopped
+   * earlier in handleConnectionUpdate, where retrying cannot help.
    */
   private scheduleReconnect(): void {
     this.consecutiveCloses += 1;
     const backoffSeconds = drawReconnectBackoffSeconds(this.consecutiveCloses);
-    if (backoffSeconds === null) {
-      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Connection lost repeatedly; automatic reconnect stopped. Press Link WhatsApp to reconnect.' });
-      this.logger.warn({ closes: this.consecutiveCloses }, 'WhatsApp disconnected repeatedly; automatic reconnect stopped');
-      return;
-    }
     const waitLabel = backoffSeconds < 60 ? `${backoffSeconds} seconds` : `about ${Math.round(backoffSeconds / 60)} minutes`;
-    this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: `Connection lost; reconnecting in ${waitLabel}.` });
+    this.setStatus({
+      state: 'DISCONNECTED', qrDataUrl: null, reconnectAttempt: this.consecutiveCloses,
+      error: `Connection lost; reconnecting in ${waitLabel} (attempt ${this.consecutiveCloses}).`,
+    });
     this.logger.warn({ closes: this.consecutiveCloses, backoffSeconds }, 'WhatsApp disconnected; scheduling reconnect');
     this.reconnectTimer = setTimeout(() => void this.start(), backoffSeconds * 1_000);
   }
@@ -476,7 +577,8 @@ export class WhatsAppManager {
       if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
       if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
       if (await joinsInWindow(this.accountId, policy.burst.windowMinutes * 60_000) >= policy.burst.limit) throw new Error(`Join limit reached: at most ${policy.burst.limit} joins per ${policy.burst.windowMinutes} minutes. Try again later.`);
-      if (await joinsToday(this.accountId) >= policy.dailyCap) throw new Error(`Daily join limit reached: at most ${policy.dailyCap} joins per day. Try again tomorrow.`);
+      const dailyGoal = dailyJoinGoal(policy, this.accountId);
+      if (await joinsToday(this.accountId) >= dailyGoal) throw new Error(`Daily join limit reached: at most ${dailyGoal} joins per day. Try again tomorrow.`);
       // Random wait between joins is built into the policy; the queue wait
       // below is the only place joins are throttled.
       const last = await lastJoinAt(this.accountId);

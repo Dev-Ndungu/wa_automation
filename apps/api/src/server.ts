@@ -2,9 +2,11 @@ import cookie from '@fastify/cookie';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import Fastify from 'fastify';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { gzip } from 'node:zlib';
 import { ensureInitialAdministrator, removeExpiredSessions, removeLegacyDefaultAdministrator } from './auth/service.js';
 import { AccountService } from './accounts/service.js';
 import { config } from './config.js';
@@ -47,6 +49,37 @@ const sendDashboardFile = async (relativePath: string) => {
   return { filePath, contents: await readFile(filePath) };
 };
 
+const gzipAsync = promisify(gzip);
+
+// Dashboard assets keep stable file names, so a browser that cached an older
+// bundle would keep running stale code even after a rebuild. Revalidate assets
+// with an ETag on every load, and never cache the HTML entry point.
+const assetTag = async (filePath: string) => {
+  const info = await stat(filePath);
+  return `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
+};
+
+// Campaign and group payloads are hundreds of kilobytes of JSON. Compressing
+// them keeps the dashboard's polling cheap; API responses are never cached so
+// every refresh reflects the current database.
+app.addHook('onSend', async (request, reply, payload) => {
+  if (payload === null || payload === undefined) return payload;
+  if (request.url.startsWith('/api/')) reply.header('cache-control', 'no-store');
+  const contentType = String(reply.getHeader('content-type') ?? '');
+  const compressible = contentType.includes('application/json')
+    || contentType.startsWith('text/')
+    || contentType.includes('javascript');
+  if (!compressible || reply.getHeader('content-encoding')) return payload;
+  if (!/\bgzip\b/i.test(String(request.headers['accept-encoding'] ?? ''))) return payload;
+  const buffer = Buffer.isBuffer(payload) ? payload : typeof payload === 'string' ? Buffer.from(payload) : null;
+  if (!buffer || buffer.length < 1024) return payload;
+  const compressed = await gzipAsync(buffer);
+  reply.header('content-encoding', 'gzip');
+  reply.header('vary', 'Origin, Accept-Encoding');
+  reply.header('content-length', compressed.length);
+  return compressed;
+});
+
 await app.register(cookie);
 // The dashboard is normally served same-origin by this API, but allow the
 // configured dev origin and the two common local hostnames so an accidental
@@ -71,11 +104,14 @@ await app.register(campaignRoutes(accounts));
 
 app.get('/', async (_request, reply) => {
   const { contents } = await sendDashboardFile('index.html');
-  return reply.type('text/html; charset=utf-8').send(contents);
+  return reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(contents);
 });
 app.get('/assets/*', async (request, reply) => {
   const asset = (request.params as { '*': string })['*'];
   const { filePath, contents } = await sendDashboardFile(`assets/${asset}`);
+  const etag = await assetTag(filePath);
+  reply.header('cache-control', 'no-cache').header('etag', etag);
+  if (request.headers['if-none-match'] === etag) return reply.code(304).send();
   return reply.type(contentTypes[extname(filePath).toLowerCase()] ?? 'application/octet-stream').send(contents);
 });
 

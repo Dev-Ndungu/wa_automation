@@ -21,24 +21,44 @@ following fixed, non-configurable precautions:
 - The connection uses a stock, unbranded browser profile (Safari on macOS), not
   a custom client identity.
 - Presence is never marked online, and full chat history is never synced.
-- Sends are paced with random gaps (60s–4min), random campaign warm-up, a quiet
-  window after every reconnect, and a hard cap of 300 messages per account per
-  day. Reaching the cap pauses the campaign for the rest of the day; it resumes
-  itself once the cap resets at UTC midnight and the 06:00 EAT send window is
-  open again, so no operator action is needed for a new day.
+- Sends follow a fixed hourly plan (`apps/api/src/safety/send-plan.ts`). Each
+  East Africa hour gets a goal drawn once for that hour, and the goal's sends
+  are spread across the hour's remaining minutes with a fresh jitter per send,
+  so no gap or rate repeats. The fanned-out day is: 16:00–18:30 about 15 an
+  hour, 18:30–midnight 20–30 an hour (occasionally 35–40), midnight–02:00
+  8–12 an hour, and 02:00–16:00 quiet — nothing sends for those 14 hours.
+  Status posts and group messages share one hourly goal per account, so two
+  campaigns cannot each spend a budget of their own. A 40-second floor stops a
+  send that fell behind the plan from catching up in a burst, random campaign
+  warm-up still applies, and every reconnect still gets a quiet settle window.
+  Separate hard caps of 350 status posts and 350 group messages per account per
+  day remain as a backstop. Reaching a cap pauses that campaign for the rest of
+  the day; it resumes itself once the budget resets at UTC midnight and a
+  sending hour is open again, so no operator action is needed for a new day.
 - Group joins only ever happen when an administrator presses Join on a saved
   link or submits a list to the join queue. Nothing joins a group on its own.
-  Joins are capped at 1 per 5 hours and 5 per account per day, 2–4 hours
-  apart, during the 06:00–23:00 EAT window. Automatically joining groups from
-  discovered links is deliberately not implemented.
+  Every account draws a daily join goal of 10–20 groups, a fresh number for
+  each account and each East Africa day, and the queue stops at that number.
+  Joins are at most 2 per hour and 30–55 minutes apart, during their own
+  06:00–23:00 EAT window (independent of the send plan); new accounts also take
+  one or two random 60–120 minute quiet blocks inside it. An account still
+  catching up on a backlog pushes to 20–50 a day. The draw is stable, so a
+  restart or a retry never changes the day's number. Automatically joining
+  groups from discovered links is deliberately not implemented.
 - A campaign is split across linked accounts only when those accounts are
   already members of the target groups; nothing is joined to prepare a
-  campaign. Each account keeps its own daily send cap, and the campaign card in
-  the dashboard shows combined progress.
+  campaign. Each account keeps its own daily status and message caps, and the
+  campaign card in the dashboard shows combined progress.
 - Every group gets a random 18–48h cooldown, and freshly joined groups get a
   120–360 minute grace period before their first campaign message.
-- Failed connection attempts back off on a widening ladder and stop entirely;
-  a refused (403) session never reconnects automatically.
+- Failed connection attempts back off on a widening ladder and then keep
+  retrying at the slowest rung (one attempt every 5–15 minutes), so a transient
+  network drop never leaves the account offline for hours. A refused (403) or
+  logged-out session is different: it stops automatically, because retrying a
+  rejected session cannot succeed.
+- The dashboard reports how long the account has been offline today. Sending
+  pauses while the account is disconnected, so a campaign that looks slow is
+  usually waiting for the connection, not for its own pacing.
 
 A new account can only join a group when a saved invite link for it exists.
 Discovered links are kept, so an operator can join from the Links page at any

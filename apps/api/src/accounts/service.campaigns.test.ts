@@ -561,6 +561,39 @@ test('re-adding a removed group queues it again', async () => {
   await accounts.campaignAction(created.id, 'stop');
 });
 
+test('removing a failed group from a live edit cancels it everywhere', async () => {
+  const accounts = new AccountService(loggerStub);
+  const timestamp = new Date().toISOString();
+  await addGroup('main', 'remove-failed@g.us');
+  await addGroup('main', 'remove-kept@g.us');
+  const mainRuntime = await accounts.get('main');
+  const captured = await mainRuntime.campaigns.captureManualSource({ text: 'Remove failed', label: 'Remove failed' });
+  const created = await accounts.createCampaign('main', {
+    name: 'Remove failed', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['remove-failed@g.us', 'remove-kept@g.us'], schedule: { type: 'ONCE' },
+  }) as { id: string };
+  await db.update(campaigns).set({ status: 'RUNNING', startedAt: timestamp }).where(eq(campaigns.id, created.id));
+  await db.update(campaignTargets).set({ status: 'FAILED', errorMessage: 'item-not-found' })
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'remove-failed@g.us')));
+
+  await accounts.updateCampaign(created.id, {
+    name: 'Remove failed', sourceMessageId: undefined, sourceMessageIds: [captured.sources[0].id],
+    groupJids: ['remove-kept@g.us'], schedule: { type: 'ONCE' },
+  });
+
+  const [removed] = await db.select().from(campaignTargets)
+    .where(and(eq(campaignTargets.campaignId, created.id), eq(campaignTargets.groupJid, 'remove-failed@g.us')));
+  assert.equal(removed.status, 'CANCELLED', 'a failed unsent group must not survive its removal');
+
+  // Removed rows stay for a later re-add, but neither the detail used to edit
+  // the campaign nor the dashboard card may present them as still targeted.
+  const detail = await accounts.getCampaign(created.id) as { targets: Array<{ groupJid: string }> };
+  assert.deepEqual(detail.targets.map((target) => target.groupJid), ['remove-kept@g.us']);
+  const card = (await accounts.listCampaigns()).find((entry) => entry.id === created.id)!;
+  assert.equal(card.targets.some((target) => target.groupJid === 'remove-failed@g.us'), false);
+  await accounts.campaignAction(created.id, 'stop');
+});
+
 test('a single-account campaign becomes a distribution when another member connects', async () => {
   const accounts = new AccountService(loggerStub);
   const newcomerId = randomUUID();

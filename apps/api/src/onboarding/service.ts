@@ -6,7 +6,7 @@ import { groups, onboardingDaily, whatsappAccounts } from '../db/schema.js';
 import { joinsToday } from '../safety/limits.js';
 import { insideQuietBlocks, type JoinQueueService, type QuietBlock } from '../joins/service.js';
 import { availableLinksFor, refreshAdminLinks } from './link-pool.js';
-import { drawDailyTarget, drawQuietBlocks, nextStage, policyFor, type OnboardingStage } from './policy.js';
+import { dailyJoinGoal, drawQuietBlocks, eastAfricaDay, nextStage, policyFor, type OnboardingStage } from './policy.js';
 import type { WhatsAppManager, WhatsAppStatus } from '../whatsapp/manager.js';
 
 export type OnboardingReference = { accountId: string; fetchLink: (groupJid: string) => Promise<string> };
@@ -182,12 +182,22 @@ export class OnboardingService {
   }
 
   private async dailyState(stage: OnboardingStage): Promise<{ target: number; quietBlocks: QuietBlock[] }> {
-    const day = this.eatDay();
+    const day = eastAfricaDay(this.now());
+    const policy = policyFor(stage, this.accountId === 'main');
+    // The day's goal always comes from the frozen policy, never from the stored
+    // row: the row is a record for the dashboard, so a policy or stage change
+    // takes effect the same day instead of waiting for the next one.
+    const target = dailyJoinGoal(policy, this.accountId, day);
     const [existing] = await db.select().from(onboardingDaily)
       .where(and(eq(onboardingDaily.accountId, this.accountId), eq(onboardingDaily.day, day))).limit(1);
-    if (existing) return { target: existing.dailyTarget, quietBlocks: JSON.parse(existing.quietBlocks) as QuietBlock[] };
-    const policy = policyFor(stage, this.accountId === 'main');
-    const target = drawDailyTarget(policy, this.rng);
+    if (existing) {
+      if (existing.dailyTarget !== target) {
+        await db.update(onboardingDaily).set({ dailyTarget: target }).where(eq(onboardingDaily.id, existing.id));
+      }
+      // Quiet blocks stay as drawn: they are the day's human-looking pauses,
+      // not a limit a policy change should move.
+      return { target, quietBlocks: JSON.parse(existing.quietBlocks) as QuietBlock[] };
+    }
     const quietBlocks = drawQuietBlocks(policy, this.rng);
     await db.insert(onboardingDaily).values({
       id: randomUUID(), accountId: this.accountId, day, dailyTarget: target,
@@ -216,11 +226,4 @@ export class OnboardingService {
       || (status.state === 'DISCONNECTED' && /403|forbidden|refused/i.test(status.error ?? ''));
   }
 
-  private eatDay(): string {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit',
-    }).formatToParts(this.now());
-    const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '00';
-    return `${value('year')}-${value('month')}-${value('day')}`;
-  }
 }

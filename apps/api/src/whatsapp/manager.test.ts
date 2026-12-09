@@ -75,3 +75,97 @@ test('sendGroupStatus rejects a non-group JID and a disconnected account', async
     /not connected/,
   );
 });
+
+type ManagerInternals = {
+  consecutiveCloses: number;
+  reconnectTimer: NodeJS.Timeout | null;
+  needsFreshLink: boolean;
+  disconnectedAtMs: number | null;
+  socket: unknown;
+  scheduleReconnect: () => void;
+  markDisconnected: () => void;
+  markConnected: () => void;
+  handleConnectionUpdate: (socket: unknown, update: unknown) => Promise<void>;
+  status: { state: string; error: string | null; reconnectAttempt: number };
+};
+
+const internalsOf = (manager: WhatsAppManager) => manager as unknown as ManagerInternals;
+
+test('a repeated close keeps retrying at the slowest reconnect tier instead of stopping', () => {
+  // Losing the session for hours was the real cause of slow campaigns: the
+  // ladder used to abandon reconnection after the last tier.
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-reconnect-test', 'main');
+  const internals = internalsOf(manager);
+  internals.consecutiveCloses = 4;
+  internals.scheduleReconnect();
+
+  assert.ok(internals.reconnectTimer, 'the fifth consecutive close must still schedule a retry');
+  assert.equal(internals.consecutiveCloses, 5);
+  assert.equal(internals.status.reconnectAttempt, 5);
+  assert.match(String(internals.status.error), /attempt 5/);
+  assert.match(String(internals.status.error), /about (5|6|7|8|9|1[0-5]) minutes/, 'the wait must stay inside the slowest tier (300-900s)');
+  clearTimeout(internals.reconnectTimer!);
+});
+
+test('a 403 close still stops automatic reconnection', async () => {
+  // WhatsApp refusing the session is not a transient drop; retrying cannot help.
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-reconnect-test', 'main');
+  const internals = internalsOf(manager);
+  const socket = {};
+  internals.socket = socket;
+
+  await internals.handleConnectionUpdate(socket, { connection: 'close', lastDisconnect: { error: { output: { statusCode: 403 } } } });
+
+  assert.equal(internals.reconnectTimer, null);
+  assert.equal(internals.needsFreshLink, true);
+  assert.match(String(internals.status.error), /refused the connection \(403\)/);
+});
+
+test('a logged-out close still stops automatic reconnection', async () => {
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-reconnect-test', 'main');
+  const internals = internalsOf(manager);
+  const socket = {};
+  internals.socket = socket;
+
+  await internals.handleConnectionUpdate(socket, { connection: 'close', lastDisconnect: { error: { output: { statusCode: 401 } } } });
+
+  assert.equal(internals.reconnectTimer, null);
+  assert.equal(internals.status.state, 'LOGGED_OUT');
+});
+
+test('offline time accumulates across an outage and is reported in the status', () => {
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-offline-test', 'main');
+  const internals = internalsOf(manager);
+
+  internals.markDisconnected();
+  // Pretend the outage began 90 seconds ago.
+  internals.disconnectedAtMs = Date.now() - 90_000;
+  assert.ok(manager.getStatus().offlineTodaySeconds >= 90, 'a still-open outage must be counted up to now');
+
+  internals.markConnected();
+  assert.equal(internals.disconnectedAtMs, null, 'reconnecting must close the outage clock');
+  assert.ok(manager.getStatus().offlineTodaySeconds >= 90, 'the finished outage must stay in today’s total');
+});
+
+test('a logged outage that ended before this process started still counts as offline time', async () => {
+  // The whole point of the metric: an outage that happened before a restart
+  // must not vanish, or "slow" cannot be explained after the fact.
+  const { db } = await import('../db/client.js');
+  const { operationalLogs } = await import('../db/schema.js');
+  const { randomUUID } = await import('node:crypto');
+  const accountId = `offline-seed-${randomUUID()}`;
+  const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+  const details = JSON.stringify({ accountId });
+  const earlier = new Date(Date.parse(dayStart) + 60_000).toISOString();
+  const later = new Date(Date.parse(dayStart) + 60_000 + 600_000).toISOString();
+  await db.insert(operationalLogs).values([
+    { id: randomUUID(), level: 'info', event: 'whatsapp.disconnected', details, createdAt: earlier },
+    { id: randomUUID(), level: 'info', event: 'whatsapp.connected', details, createdAt: later },
+  ]);
+
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-seed-test', accountId);
+  const offlineSeconds = await manager.offlineSecondsToday();
+
+  assert.ok(offlineSeconds >= 600, `expected at least 600s of offline time, got ${offlineSeconds}`);
+  assert.ok(offlineSeconds < 700, 'only the logged 10-minute outage may be counted');
+});

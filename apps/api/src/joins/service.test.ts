@@ -19,7 +19,7 @@ import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { actionLog, groupInviteLinks, joinQueue, whatsappAccounts } from '../db/schema.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
-import type { JoinPolicy } from '../onboarding/policy.js';
+import { dailyJoinGoal, policyFor, type JoinPolicy } from '../onboarding/policy.js';
 
 const noop = () => {};
 const loggerStub = { info: noop, error: noop, warn: noop, debug: noop, fatal: noop, trace: noop, silent: noop, child: noop } as unknown as FastifyBaseLogger;
@@ -238,5 +238,39 @@ test('processNextDue uses the supplied policy daily cap', async () => {
     await service.processNextDue(policy);
     await service.processNextDue(policy);
     assert.equal(joinedCodes.length, 1);
+  });
+});
+
+test('the day goal, not just the cap, stops joining once it is reached', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.delete(actionLog);
+    const joinedCodes: string[] = [];
+    const stub = whatsappStub('CONNECTED', joinedCodes);
+    stub.joinGroup = async (code: string) => {
+      joinedCodes.push(code);
+      await recordJoin('main', code);
+      return `${code}@g.us`;
+    };
+    const service = new JoinQueueService(stub, loggerStub);
+    // The real main-account goals, with pacing removed so the goal is the only
+    // thing under test.
+    const policy: JoinPolicy = { ...policyFor('STEADY', true), burst: { limit: 999, windowMinutes: 1 }, gapSeconds: { min: 0, max: 0 } };
+    const goal = dailyJoinGoal(policy, 'main');
+    assert.ok(goal >= 10 && goal <= 20, `today's goal is 10-20, got ${goal}`);
+
+    for (let index = 0; index < goal - 1; index += 1) await recordJoin('main', `seed-${index}`);
+    await service.enqueueOnboarding([{ inviteUrl: 'https://chat.whatsapp.com/GOAL1', inviteCode: 'GOAL1' }]);
+    await service.processNextDue(policy);
+    assert.equal(joinedCodes.length, 1, `the join that completes the ${goal}-join goal is still delivered`);
+
+    await service.enqueueOnboarding([{ inviteUrl: 'https://chat.whatsapp.com/GOAL2', inviteCode: 'GOAL2' }]);
+    await service.processNextDue(policy);
+    assert.equal(joinedCodes.length, 1, 'no join after the day goal is reached');
+
+    const listed = await service.list(policy);
+    assert.equal(listed.dailyGoal, goal);
+    assert.equal(listed.joinsToday, goal);
+    assert.equal(listed.dailyLimitReached, true);
   });
 });

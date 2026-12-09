@@ -13,7 +13,7 @@ import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { discoveredLinks, groupInviteLinks, groups, joinQueue, onboardingDaily, whatsappAccounts } from '../db/schema.js';
 import type { JoinQueueService } from '../joins/service.js';
-import type { JoinPolicy } from './policy.js';
+import { dailyJoinGoal, policyFor, type JoinPolicy } from './policy.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 
 const timestamp = '2026-06-15T06:00:00.000Z'; // 09:00 EAT
@@ -104,14 +104,17 @@ test('a connected fresh account seeds the pool and processes under its stage pol
   await service.sweep();
 
   const [daily] = await db.select().from(onboardingDaily).where(eq(onboardingDaily.accountId, 'fresh'));
-  assert.equal(daily.dailyTarget, 5);
+  // The day's goal is the policy's 10-20 draw for this account and East Africa
+  // day, so it is stable rather than a fresh random number per read.
+  assert.equal(daily.dailyTarget, dailyJoinGoal(policyFor('FRESH', false), 'fresh', '2026-06-15'));
+  assert.ok(daily.dailyTarget >= 10 && daily.dailyTarget <= 20, `a fresh account draws 10-20, got ${daily.dailyTarget}`);
   assert.equal(seeded.length, 1);
   assert.deepEqual(seeded[0].map((link) => link.inviteUrl).sort(), [
     'https://chat.whatsapp.com/ADMIN1',
     'https://chat.whatsapp.com/DISC1',
   ]);
   assert.equal(processed.length, 1);
-  assert.equal(processed[0].policy.dailyCap, 5);
+  assert.equal(processed[0].policy.dailyCap, 20, 'the queue policy is capped at twenty, with the day goal below it');
 });
 
 test('a paused account does not seed or process', async () => {
@@ -202,6 +205,24 @@ test('catch-up continues while onboarding joins are queued', async () => {
   assert.equal(processed.length, 1);
 });
 
+test('a stored daily goal from an older policy follows the current policy the same day', async () => {
+  await db.delete(onboardingDaily);
+  await db.insert(onboardingDaily).values({
+    id: randomUUID(), accountId: 'fresh', day: '2026-06-15', dailyTarget: 5,
+    quietBlocks: JSON.stringify([{ startMinute: 600, endMinute: 700 }]), joinedCount: 0, createdAt: timestamp,
+  });
+
+  const { service: joins } = joinsStub();
+  const snapshot = await onboarding(whatsappStub('CONNECTED'), joins).snapshot();
+  const expected = dailyJoinGoal(policyFor(snapshot.stage, false), 'fresh', '2026-06-15');
+  assert.equal(snapshot.dailyTarget, expected, 'the day goal is recomputed from the policy, not read from the old row');
+  assert.ok(expected >= 10, `the new policy never drops below ten a day, got ${expected}`);
+  assert.equal(snapshot.quietBlocks.length, 1, 'the day keeps the quiet blocks it already drew');
+
+  const [row] = await db.select().from(onboardingDaily).where(eq(onboardingDaily.accountId, 'fresh'));
+  assert.equal(row.dailyTarget, expected, 'the stored row is corrected so the dashboard agrees with the gate');
+});
+
 test('the snapshot reports stage, coverage and the daily cap', async () => {
   const { service: joins } = joinsStub();
   const snapshot = await onboarding(whatsappStub('CONNECTED'), joins).snapshot();
@@ -209,5 +230,5 @@ test('the snapshot reports stage, coverage and the daily cap', async () => {
   assert.equal(snapshot.referenceGroups, 2);
   assert.equal(snapshot.covered, 2);
   assert.deepEqual(snapshot.uncovered, []);
-  assert.equal(snapshot.dailyTarget, 5);
+  assert.equal(snapshot.dailyTarget, dailyJoinGoal(policyFor('FRESH', false), 'fresh', '2026-06-15'), 'the snapshot shows the day goal');
 });
