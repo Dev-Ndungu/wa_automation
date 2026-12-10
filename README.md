@@ -1,6 +1,6 @@
 # WhatsApp Group Control
 
-A self-hosted, privacy-conscious administration dashboard for a WhatsApp account that you legitimately control. The system discovers WhatsApp group invite links posted in groups, lets an administrator explicitly confirm joining one selected invite at a time, and forwards a specifically selected existing message to an explicit group allowlist. Campaigns whose target groups are shared by several linked accounts are split across those accounts, but only accounts that are already members receive a share. It never joins groups automatically, messages individuals, collects group members, or uses evasion features.
+A self-hosted, privacy-conscious administration dashboard for a WhatsApp account that you legitimately control. The system discovers WhatsApp group invite links posted in groups, lets an administrator explicitly confirm joining one selected invite at a time, and forwards a specifically selected existing message to an explicit group allowlist. Linked onboarding accounts also join from that shared pool on a fixed, randomized daily schedule so they can cover the main account's groups. Campaigns whose target groups are shared by several linked accounts are split across those accounts, but only accounts that are already members receive a share. It never messages individuals, collects group members, or uses evasion features.
 
 > Baileys is an unofficial WhatsApp Web library and is not affiliated with, endorsed by, or supported by WhatsApp. Ensure your use complies with WhatsApp's terms and with applicable law.
 
@@ -35,16 +35,19 @@ following fixed, non-configurable precautions:
   day remain as a backstop. Reaching a cap pauses that campaign for the rest of
   the day; it resumes itself once the budget resets at UTC midnight and a
   sending hour is open again, so no operator action is needed for a new day.
-- Group joins only ever happen when an administrator presses Join on a saved
-  link or submits a list to the join queue. Nothing joins a group on its own.
-  Every account draws a daily join goal of 10–20 groups, a fresh number for
-  each account and each East Africa day, and the queue stops at that number.
-  Joins are at most 2 per hour and 30–55 minutes apart, during their own
-  06:00–23:00 EAT window (independent of the send plan); new accounts also take
-  one or two random 60–120 minute quiet blocks inside it. An account still
-  catching up on a backlog pushes to 20–50 a day. The draw is stable, so a
-  restart or a retry never changes the day's number. Automatically joining
-  groups from discovered links is deliberately not implemented.
+- Group joins only ever happen through the join queue: an administrator presses
+  Join on a saved link, submits a list, or leaves a linked onboarding account
+  running, which joins from the shared pool of admin and discovered invite
+  links on its own. Every account draws a daily join goal of 10–20 groups, a
+  fresh number for each account and each East Africa day, and the queue stops
+  at that number. The queue only holds the joins the current day still needs;
+  target groups (the reference account’s own groups) are chosen first, and
+  unrelated discovered links fill the day when no target link is left. Joins
+  are at most 2 per hour and 30–55 minutes apart, during their own 06:00–23:00
+  EAT window (independent of the send plan); new accounts also take one or two
+  random 60–120 minute quiet blocks inside it. An account still catching up on
+  a backlog pushes to 20–50 a day. The draw is stable, so a restart or a retry
+  never changes the day's number.
 - A campaign is split across linked accounts only when those accounts are
   already members of the target groups; nothing is joined to prepare a
   campaign. Each account keeps its own daily status and message caps, and the

@@ -149,6 +149,7 @@ export async function bootstrapDatabase(): Promise<void> {
   }
   await db.run(sql`CREATE TABLE IF NOT EXISTS onboarding_daily (id text PRIMARY KEY NOT NULL, account_id text NOT NULL REFERENCES whatsapp_accounts(id) ON DELETE CASCADE, day text NOT NULL, daily_target integer NOT NULL, quiet_blocks text NOT NULL, joined_count integer NOT NULL DEFAULT 0, created_at text NOT NULL, UNIQUE(account_id, day))`);
   await db.run(sql`CREATE TABLE IF NOT EXISTS group_invite_links (group_jid text PRIMARY KEY NOT NULL, invite_url text NOT NULL, fetched_at text NOT NULL, fetched_by_account_id text NOT NULL)`);
+  await db.run(sql`CREATE TABLE IF NOT EXISTS invite_targets (invite_code text PRIMARY KEY NOT NULL, group_jid text NOT NULL DEFAULT '', group_name text, resolved_at text NOT NULL)`);
   await db.run(sql`CREATE TABLE IF NOT EXISTS group_activity (group_jid text PRIMARY KEY NOT NULL, last_campaign_sent_at text, last_status_sent_at text, updated_at text NOT NULL)`);
   // Anti-restriction pacing is now built-in and non-configurable (see
   // safety/limits.ts): drop any per-account settings rows users saved earlier

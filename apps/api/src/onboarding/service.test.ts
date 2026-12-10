@@ -13,7 +13,7 @@ import { eq } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { discoveredLinks, groupInviteLinks, groups, joinQueue, onboardingDaily, whatsappAccounts } from '../db/schema.js';
 import type { JoinQueueService } from '../joins/service.js';
-import { dailyJoinGoal, policyFor, type JoinPolicy } from './policy.js';
+import { dailyJoinGoal, eastAfricaDay, policyFor, type JoinPolicy, type OnboardingStage } from './policy.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 
 const timestamp = '2026-06-15T06:00:00.000Z'; // 09:00 EAT
@@ -27,24 +27,30 @@ function whatsappStub(state: 'CONNECTED' | 'DISCONNECTED' = 'CONNECTED', error: 
   return {
     getStatus: () => ({ state, phone: null, lastConnectedAt: null, qrDataUrl: null, error }),
     getGroupInviteLink: async (jid: string) => `https://chat.whatsapp.com/MAIN-${jid.split('@')[0]}`,
+    getInviteInfo: async (code: string) => ({ groupJid: `${code}-target@g.us`, groupName: code }),
   } as unknown as WhatsAppManager;
 }
 
-function joinsStub(pendingOnboarding = false): {
+function joinsStub(pendingOnboarding: boolean | number = false): {
   seeded: SeededLink[][];
   processed: Array<{ policy: JoinPolicy; blocks: unknown }>;
+  pruned: number[];
   service: JoinQueueService;
 } {
+  const pending = typeof pendingOnboarding === 'number' ? pendingOnboarding : pendingOnboarding ? 1 : 0;
   const seeded: SeededLink[][] = [];
   const processed: Array<{ policy: JoinPolicy; blocks: unknown }> = [];
+  const pruned: number[] = [];
   const service = {
     enqueueOnboarding: async (links: SeededLink[]) => { seeded.push(links); return links.length; },
     processNextDue: async (policy: JoinPolicy, blocks: unknown) => { processed.push({ policy, blocks }); },
-    hasPendingOnboarding: async () => pendingOnboarding,
+    hasPendingOnboarding: async () => pending > 0,
+    pendingOnboardingCount: async () => pending,
+    pruneOnboarding: async (keep: number) => { pruned.push(keep); return 0; },
     list: async () => ({ estimatedNextJoinAt: null }),
     stop: () => {},
   } as unknown as JoinQueueService;
-  return { seeded, processed, service };
+  return { seeded, processed, pruned, service };
 }
 
 function onboarding(whatsapp: WhatsAppManager, joins: JoinQueueService): InstanceType<typeof OnboardingService> {
@@ -231,4 +237,55 @@ test('the snapshot reports stage, coverage and the daily cap', async () => {
   assert.equal(snapshot.covered, 2);
   assert.deepEqual(snapshot.uncovered, []);
   assert.equal(snapshot.dailyTarget, dailyJoinGoal(policyFor('FRESH', false), 'fresh', '2026-06-15'), 'the snapshot shows the day goal');
+});
+
+test('seeding stays inside the day goal, trims a backlog and prefers the target link', async () => {
+  await db.insert(whatsappAccounts).values({
+    id: 'seeder', name: 'Seeder', phone: null,
+    onboardingState: 'STEADY', onboardingStartedAt: timestamp, onboardingStageChangedAt: timestamp,
+    referenceAccountId: 'main', createdAt: timestamp, updatedAt: timestamp,
+  }).onConflictDoNothing();
+  await addGroup('main', '1500@g.us', true);
+  await db.insert(groupInviteLinks).values({
+    groupJid: '1500@g.us', inviteUrl: 'https://chat.whatsapp.com/ADMIN1500', fetchedAt: timestamp, fetchedByAccountId: 'main',
+  }).onConflictDoUpdate({
+    target: groupInviteLinks.groupJid,
+    set: { inviteUrl: 'https://chat.whatsapp.com/ADMIN1500', fetchedAt: timestamp, fetchedByAccountId: 'main' },
+  });
+  for (let index = 0; index < 30; index += 1) {
+    await addDiscovered('main', `https://chat.whatsapp.com/SEED${index}`, `SEED${index}`);
+  }
+  const goal = dailyJoinGoal(policyFor('STEADY', false), 'seeder', eastAfricaDay(fixedNow));
+  const { seeded, pruned, processed, service: joins } = joinsStub(500);
+  const whatsapp = whatsappStub('CONNECTED');
+  const service = new OnboardingService('seeder', whatsapp, joins, loggerStub, {
+    reference: { accountId: 'main', fetchLink: (jid) => whatsapp.getGroupInviteLink!(jid) },
+    now: () => fixedNow,
+    rng: () => 0.5,
+  });
+
+  await service.sweep();
+
+  assert.deepEqual(pruned, [0], 'a backlog larger than the day goal is rebuilt from the current pool');
+  assert.equal(seeded.length, 1);
+  assert.equal(seeded[0].length, goal, 'only the joins still needed today are queued, not another ten every minute');
+  assert.equal(seeded[0][0].source, 'ADMIN', 'the known target group is chosen before unrelated discovered links');
+  assert.equal(processed.length, 1);
+});
+
+test('a queue that already covers the day goal is not seeded again', async () => {
+  const goal = dailyJoinGoal(policyFor('STEADY', false), 'seeder', eastAfricaDay(fixedNow));
+  const { seeded, pruned, processed, service: joins } = joinsStub(goal);
+  const whatsapp = whatsappStub('CONNECTED');
+  const service = new OnboardingService('seeder', whatsapp, joins, loggerStub, {
+    reference: { accountId: 'main', fetchLink: (jid) => whatsapp.getGroupInviteLink!(jid) },
+    now: () => fixedNow,
+    rng: () => 0.5,
+  });
+
+  await service.sweep();
+
+  assert.equal(seeded.length, 0, 'the queued joins already cover the rest of the day');
+  assert.deepEqual(pruned, []);
+  assert.equal(processed.length, 1);
 });

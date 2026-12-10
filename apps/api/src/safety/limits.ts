@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
-import { db } from '../db/client.js';
+import { db, withBusyRetry } from '../db/client.js';
 import { actionLog } from '../db/schema.js';
 
 /**
@@ -214,7 +214,9 @@ export function drawReconnectSettleSeconds(rng: () => number = Math.random): num
 /** Record a group join in action_log. groupJid is accepted for future use; action_log has no group column. */
 export async function recordJoin(accountId: string, groupJid: string): Promise<void> {
   void groupJid;
-  await db.insert(actionLog).values({ id: randomUUID(), accountId, action: 'JOIN', createdAt: timestamp() });
+  // A completed join must always be counted against the day's goal, even when
+  // the other account happens to be mid group-sync.
+  await withBusyRetry(() => db.insert(actionLog).values({ id: randomUUID(), accountId, action: 'JOIN', createdAt: timestamp() }));
 }
 
 /**

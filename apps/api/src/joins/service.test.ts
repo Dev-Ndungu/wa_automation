@@ -274,3 +274,50 @@ test('the day goal, not just the cap, stops joining once it is reached', async (
     assert.equal(listed.dailyLimitReached, true);
   });
 });
+
+test('pruneOnboarding trims queued auto-joins only', async () => {
+  await clearTables();
+  const service = new JoinQueueService(whatsappStub('CONNECTED'), loggerStub);
+  await service.enqueue({ links: ['https://chat.whatsapp.com/MANUAL9'] });
+  await service.enqueueOnboarding([
+    { inviteUrl: 'https://chat.whatsapp.com/TRIM1', inviteCode: 'TRIM1' },
+    { inviteUrl: 'https://chat.whatsapp.com/TRIM2', inviteCode: 'TRIM2' },
+    { inviteUrl: 'https://chat.whatsapp.com/TRIM3', inviteCode: 'TRIM3' },
+  ]);
+  assert.equal(await service.pendingOnboardingCount(), 3);
+  assert.equal(await service.pruneOnboarding(1), 2);
+  assert.equal(await service.pendingOnboardingCount(), 1);
+  const rows = await db.select().from(joinQueue);
+  assert.equal(rows.filter((row) => row.source === 'MANUAL').length, 1, 'an operator submission is never trimmed');
+  assert.deepEqual(rows.filter((row) => row.source === 'ONBOARDING').map((row) => row.inviteCode), ['TRIM1']);
+});
+
+test('a dead invite is not retried on the next tick', async () => {
+  await duringJoinWindow(async () => {
+    await clearTables();
+    await db.delete(actionLog);
+    const attempts: string[] = [];
+    const stub = whatsappStub('CONNECTED');
+    stub.joinGroup = async (code: string) => {
+      attempts.push(code);
+      throw new Error('item-not-found');
+    };
+    const service = new JoinQueueService(stub, loggerStub);
+    await service.enqueueOnboarding([
+      { inviteUrl: 'https://chat.whatsapp.com/DEAD1', inviteCode: 'DEAD1' },
+      { inviteUrl: 'https://chat.whatsapp.com/DEAD2', inviteCode: 'DEAD2' },
+    ]);
+    await service.processNextDue();
+    assert.deepEqual(attempts, ['DEAD1']);
+
+    // The next minute tick must wait out the failed-attempt backoff instead of
+    // accepting the next link right away.
+    mock.timers.tick(60_000);
+    await service.processNextDue();
+    assert.deepEqual(attempts, ['DEAD1'], 'no second accept during the failure backoff');
+
+    mock.timers.tick(5 * 60_000);
+    await service.processNextDue();
+    assert.deepEqual(attempts, ['DEAD1', 'DEAD2'], 'the queue resumes after the backoff');
+  });
+});

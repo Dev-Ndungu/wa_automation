@@ -191,6 +191,18 @@ export const groupInviteLinks = sqliteTable('group_invite_links', {
   fetchedByAccountId: text('fetched_by_account_id').notNull(),
 });
 
+/**
+ * The group an invite code points at, resolved through WhatsApp's invite-info
+ * query. Onboarding uses it to tell a link for a target group from an
+ * unrelated discovered link without accepting the invite first.
+ */
+export const inviteTargets = sqliteTable('invite_targets', {
+  inviteCode: text('invite_code').primaryKey(),
+  groupJid: text('group_jid').notNull().default(''),
+  groupName: text('group_name'),
+  resolvedAt: text('resolved_at').notNull(),
+});
+
 export const groupActivity = sqliteTable('group_activity', {
   groupJid: text('group_jid').primaryKey(),
   lastCampaignSentAt: text('last_campaign_sent_at'),

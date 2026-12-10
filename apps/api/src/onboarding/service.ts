@@ -5,7 +5,7 @@ import { db } from '../db/client.js';
 import { groups, onboardingDaily, whatsappAccounts } from '../db/schema.js';
 import { joinsToday } from '../safety/limits.js';
 import { insideQuietBlocks, type JoinQueueService, type QuietBlock } from '../joins/service.js';
-import { availableLinksFor, refreshAdminLinks } from './link-pool.js';
+import { availableLinksFor, refreshAdminLinks, resolveInviteTargets, type PoolLink } from './link-pool.js';
 import { dailyJoinGoal, drawQuietBlocks, eastAfricaDay, nextStage, policyFor, type OnboardingStage } from './policy.js';
 import type { WhatsAppManager, WhatsAppStatus } from '../whatsapp/manager.js';
 
@@ -26,6 +26,8 @@ export type OnboardingSnapshot = {
   nextJoinAt: string | null;
 };
 
+const SWEEP_STALL_MS = 5 * 60_000;
+
 /**
  * Per-account onboarding: the daily join target/quiet blocks, pool seeding,
  * stage transitions (FRESH→RAMP→CATCH_UP→STEADY), parity with the reference
@@ -34,7 +36,7 @@ export type OnboardingSnapshot = {
  */
 export class OnboardingService {
   private timer: NodeJS.Timeout | null = null;
-  private sweeping = false;
+  private sweepingSince: number | null = null;
   private readonly reference?: OnboardingReference;
   private readonly now: () => Date;
   private readonly rng: () => number;
@@ -73,13 +75,16 @@ export class OnboardingService {
 
   public async sweep(): Promise<void> {
     // A sweep may await a long quiet-block wait; the 60s timer must not start
-    // an overlapping sweep for the same account.
-    if (this.sweeping) return;
-    this.sweeping = true;
+    // an overlapping sweep for the same account. A wedged call (a WhatsApp
+    // query that never settles) must not stall onboarding forever, so a sweep
+    // that has not finished after SWEEP_STALL_MS is abandoned and retried.
+    const started = Date.now();
+    if (this.sweepingSince !== null && started - this.sweepingSince < SWEEP_STALL_MS) return;
+    this.sweepingSince = started;
     try {
       await this.sweepOnce();
     } finally {
-      this.sweeping = false;
+      if (this.sweepingSince === started) this.sweepingSince = null;
     }
   }
 
@@ -104,7 +109,7 @@ export class OnboardingService {
     }
 
     const coverage = await this.coverage();
-    const pool = await this.pool();
+    let pool = await this.pool();
     const pendingOnboarding = await this.joins.hasPendingOnboarding();
     if (stage === 'CATCH_UP') {
       // An empty pool can simply mean every remaining link is already queued;
@@ -116,12 +121,51 @@ export class OnboardingService {
     }
 
     const policy = policyFor(stage, this.accountId === 'main');
-    if (await joinsToday(this.accountId) >= daily.target) return;
+    const joinedToday = await joinsToday(this.accountId);
+    const remaining = Math.max(0, daily.target - joinedToday);
+    if (remaining === 0) return;
     if (insideQuietBlocks(daily.quietBlocks, this.now())) return;
-    if (pool.length > 0) await this.joins.enqueueOnboarding(pool.slice(0, 10));
+
+    // The queue only ever holds what this day still needs. A backlog from an
+    // older build (or a day with a higher goal) would otherwise stop the pool
+    // from choosing target groups, so it is rebuilt from the current pool.
+    const pending = await this.joins.pendingOnboardingCount();
+    let queued = pending;
+    if (pending > remaining) {
+      await this.joins.pruneOnboarding(0);
+      queued = 0;
+    }
+
+    const needed = remaining - queued;
+    if (needed > 0) {
+      // Resolving a link is a WhatsApp query of its own, so it only happens
+      // when the queue cannot cover the day with the target groups it knows.
+      if (this.reference && pool.filter((link) => link.target).length < needed) {
+        try {
+          await resolveInviteTargets(this.accountId, this.reference.accountId, (inviteCode) => this.whatsapp.getInviteInfo(inviteCode), this.now());
+          pool = await this.pool();
+        } catch (error) {
+          this.logger.warn({ err: error, accountId: this.accountId }, 'Onboarding: invite resolution failed');
+        }
+      }
+      const picks = this.pickLinks(pool, needed);
+      if (picks.length > 0) await this.joins.enqueueOnboarding(picks);
+    }
     // Always drive the queue: once the whole pool has been seeded the pool is
     // empty, but the queued joins still need to be processed.
     await this.joins.processNextDue(policy, daily.quietBlocks);
+  }
+
+  /**
+   * Fill the day's remaining joins with target groups first (admin links and
+   * discovered links resolved to a reference group), then any other usable
+   * discovered link. The fallback is deliberate: the operator asked for a
+   * 10-20 join day even when no target group link is left.
+   */
+  private pickLinks(pool: PoolLink[], needed: number): PoolLink[] {
+    const targeted = pool.filter((link) => link.target);
+    const other = pool.filter((link) => !link.target);
+    return [...targeted, ...other].slice(0, needed);
   }
 
   public async pause(reason: string): Promise<void> {

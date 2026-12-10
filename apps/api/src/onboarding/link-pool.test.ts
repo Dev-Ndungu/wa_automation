@@ -3,14 +3,14 @@ process.env.DATABASE_PATH = `/tmp/wa-link-pool-${process.pid}.db`;
 
 const { bootstrapDatabase } = await import('../db/bootstrap.js');
 const { db } = await import('../db/client.js');
-const { availableLinksFor, refreshAdminLinks } = await import('./link-pool.js');
+const { availableLinksFor, refreshAdminLinks, resolveInviteTargets } = await import('./link-pool.js');
 
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { eq } from 'drizzle-orm';
-import { discoveredLinks, groupInviteLinks, groups, joinQueue, whatsappAccounts } from '../db/schema.js';
+import { discoveredLinks, groupInviteLinks, groups, inviteTargets, joinQueue, whatsappAccounts } from '../db/schema.js';
 
 const timestamp = new Date().toISOString();
 
@@ -113,3 +113,56 @@ test('the daily fetch cap stops refreshing at 50', async () => {
   assert.equal(count, 0);
   assert.deepEqual(fetched, []);
 });
+
+test('invite resolution records the target group and does not retry a dead code the same day', async () => {
+  await db.delete(discoveredLinks);
+  await db.delete(inviteTargets);
+  await addGroup('main', '1400@g.us', false);
+  await addDiscovered('main', 'https://chat.whatsapp.com/RES1', 'RES1');
+  await addDiscovered('main', 'https://chat.whatsapp.com/RES2', 'RES2');
+  const resolved = await resolveInviteTargets('second', 'main', async (code) => {
+    if (code === 'RES1') return { groupJid: '1400@g.us', groupName: 'Target' };
+    throw new Error('item-not-found');
+  });
+  assert.equal(resolved, 1);
+  const rows = await db.select().from(inviteTargets);
+  assert.equal(rows.find((row) => row.inviteCode === 'RES1')?.groupJid, '1400@g.us');
+  assert.equal(rows.find((row) => row.inviteCode === 'RES2')?.groupJid, '', 'a dead code is recorded, not retried');
+
+  const second = await resolveInviteTargets('second', 'main', async () => ({ groupJid: 'other@g.us', groupName: null }));
+  assert.equal(second, 0, 'neither a resolved nor a just-failed code is queried again today');
+});
+
+test('the pool prefers resolved target links and drops groups the account already joined', async () => {
+  await addDiscovered('main', 'https://chat.whatsapp.com/RES3', 'RES3');
+  await addDiscovered('main', 'https://chat.whatsapp.com/JOINED1', 'JOINED1');
+  await db.insert(inviteTargets).values({ inviteCode: 'JOINED1', groupJid: '1204@g.us', groupName: null, resolvedAt: timestamp });
+
+  const links = await availableLinksFor('second', 'main');
+  const resolvedTarget = links.find((link) => link.inviteUrl.endsWith('RES1'));
+  assert.equal(resolvedTarget?.target, true, 'a discovered link resolved to a reference group is a target');
+  assert.equal(links.find((link) => link.inviteUrl.endsWith('RES3'))?.target, false, 'an unresolved link is a fallback');
+  assert.equal(links.some((link) => link.inviteUrl.endsWith('JOINED1')), false, 'a link to a group the account is already in is skipped');
+
+  const firstFallback = links.findIndex((link) => !link.target);
+  assert.ok(firstFallback > 0, 'at least one target link exists');
+  assert.ok(links.slice(firstFallback).every((link) => !link.target), 'every target link comes before the fallbacks');
+});
+
+test('a cached link without a real invite code is refreshed and never queued', async () => {
+  await addGroup('main', '1600@g.us', true);
+  await addLink('1600@g.us', 'https://chat.whatsapp.com/undefined');
+  const fetched: string[] = [];
+  await refreshAdminLinks('main', async (jid) => {
+    fetched.push(jid);
+    return `https://chat.whatsapp.com/FIXED-${jid.split('@')[0]}`;
+  }, new Date());
+  assert.ok(fetched.includes('1600@g.us'), 'an unusable cached URL is refreshed even inside the 24h TTL');
+
+  const links = await availableLinksFor('second', 'main');
+  assert.equal(links.some((link) => !codeOf(link.inviteUrl)), false, 'no queue entry can be built from a missing code');
+});
+
+function codeOf(url: string): string {
+  return url.split('/').filter(Boolean).pop() ?? '';
+}

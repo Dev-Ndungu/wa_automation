@@ -1,15 +1,22 @@
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import type { FastifyBaseLogger } from 'fastify';
 import { randomUUID } from 'node:crypto';
-import { db } from '../db/client.js';
+import { db, withBusyRetry } from '../db/client.js';
 import { groupInviteLinks, joinQueue, whatsappAccounts } from '../db/schema.js';
 import { deduplicateInviteLinks, extractInviteLinks } from '../scanner/extract.js';
 import { joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilDailyBudgetResets, millisecondsUntilJoinWindowOpens } from '../safety/limits.js';
 import { dailyJoinGoal, policyFor, type JoinPolicy } from '../onboarding/policy.js';
+import { recordInviteTarget } from '../onboarding/link-pool.js';
 import type { WhatsAppManager } from '../whatsapp/manager.js';
 
 const now = () => new Date().toISOString();
 const TICK_MS = 60_000;
+/**
+ * A dead invite is not a join, but accepting it is still a request to
+ * WhatsApp. A short randomized pause after a failed attempt keeps a run of
+ * expired links from retrying on every minute tick.
+ */
+const FAILURE_BACKOFF_SECONDS = { min: 90, max: 240 };
 
 export type JoinQueueEnqueueInput = { text?: unknown; links?: unknown };
 export type QuietBlock = { startMinute: number; endMinute: number };
@@ -134,6 +141,30 @@ export class JoinQueueService {
     return Boolean(row);
   }
 
+  /** How many auto-join rows are still waiting, so seeding can stay near the day's goal. */
+  public async pendingOnboardingCount(): Promise<number> {
+    const [row] = await db.select({ count: sql<number>`count(*)` }).from(joinQueue)
+      .where(and(eq(joinQueue.accountId, this.accountId), eq(joinQueue.status, 'QUEUED'), eq(joinQueue.source, 'ONBOARDING')));
+    return Number(row?.count ?? 0);
+  }
+
+  /**
+   * Drop auto-join rows beyond `keep`, so an account never carries a
+   * months-long backlog of links that would stop the pool preferring the
+   * groups it still needs. Manual rows are never touched, and joined/failed
+   * history is kept.
+   */
+  public async pruneOnboarding(keep: number): Promise<number> {
+    const queued = await db.select({ id: joinQueue.id }).from(joinQueue)
+      .where(and(eq(joinQueue.accountId, this.accountId), eq(joinQueue.status, 'QUEUED'), eq(joinQueue.source, 'ONBOARDING')))
+      .orderBy(asc(joinQueue.position), asc(joinQueue.createdAt));
+    const drop = queued.slice(Math.max(0, keep));
+    if (drop.length === 0) return 0;
+    await db.delete(joinQueue).where(inArray(joinQueue.id, drop.map((row) => row.id)));
+    this.logger.info({ accountId: this.accountId, dropped: drop.length, kept: keep }, 'Onboarding: queue trimmed to the day goal');
+    return drop.length;
+  }
+
   public async list(policy: JoinPolicy = policyFor('STEADY', true)) {
     const items = await db.select().from(joinQueue)
       .where(eq(joinQueue.accountId, this.accountId))
@@ -206,6 +237,15 @@ export class JoinQueueService {
       const elapsed = (Date.now() - Date.parse(last)) / 1_000;
       if (target - elapsed > 0) return;
     }
+    const lastFailure = await this.lastFailedAt();
+    if (lastFailure) {
+      const backoff = FAILURE_BACKOFF_SECONDS.min
+        + Math.random() * (FAILURE_BACKOFF_SECONDS.max - FAILURE_BACKOFF_SECONDS.min);
+      const elapsed = (Date.now() - Date.parse(lastFailure)) / 1_000;
+      // A clock behind a stored timestamp (a test clock, or a manual system
+      // time change) must not park the queue forever.
+      if (elapsed >= 0 && elapsed < backoff) return;
+    }
 
     try {
       // The gap has already been enforced above; asking joinGroup to wait
@@ -216,21 +256,34 @@ export class JoinQueueService {
         { ...policy, gapSeconds: { min: 0, max: 0 } },
         quietBlocks,
       );
-      await db.update(joinQueue).set({ status: 'JOINED', groupJid, joinedAt: now(), errorMessage: null, failedAt: null })
-        .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId)));
+      // The invite has already been accepted, so persist the result even if the
+      // other account is committing a group sync at this instant; leaving the
+      // row QUEUED would make the next sweep join the same group again.
+      await withBusyRetry(() => db.update(joinQueue).set({ status: 'JOINED', groupJid, joinedAt: now(), errorMessage: null, failedAt: null })
+        .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId))));
+      // A discovered link only reveals its group on accept; remembering it
+      // lets later links for the same group be recognised as targets. The
+      // join is already recorded, so this hint must never turn into a failure.
+      if (!next.groupJid) {
+        try {
+          await recordInviteTarget(next.inviteCode, groupJid);
+        } catch (error) {
+          this.logger.warn({ err: error, inviteCode: next.inviteCode }, 'Could not remember the invited group');
+        }
+      }
       this.logger.info({ accountId: this.accountId, inviteCode: next.inviteCode, groupJid }, 'Bulk join queue: group joined');
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not join this group.';
       // A revoked/expired invite must not be reused by every account for the
       // rest of its 24h cache life; drop it so the pool fetches a fresh link.
       if (this.isExpiredInviteError(message)) {
-        await db.delete(groupInviteLinks).where(eq(groupInviteLinks.inviteUrl, next.inviteUrl));
+        await withBusyRetry(() => db.delete(groupInviteLinks).where(eq(groupInviteLinks.inviteUrl, next.inviteUrl)));
       }
       if (this.isRetryableJoinError(message)) {
         this.logger.warn({ accountId: this.accountId, inviteCode: next.inviteCode, err: error }, 'Bulk join queue: join deferred');
       } else {
-        await db.update(joinQueue).set({ status: 'FAILED', errorMessage: message, failedAt: now() })
-          .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId)));
+        await withBusyRetry(() => db.update(joinQueue).set({ status: 'FAILED', errorMessage: message, failedAt: now() })
+          .where(and(eq(joinQueue.id, next.id), eq(joinQueue.accountId, this.accountId))));
         this.logger.warn({ accountId: this.accountId, inviteCode: next.inviteCode, err: error }, 'Bulk join queue: join failed');
       }
     }
@@ -242,6 +295,14 @@ export class JoinQueueService {
       .orderBy(asc(joinQueue.position), asc(joinQueue.createdAt))
       .limit(1);
     return row ?? null;
+  }
+
+  private async lastFailedAt(): Promise<string | null> {
+    const [row] = await db.select({ failedAt: joinQueue.failedAt }).from(joinQueue)
+      .where(and(eq(joinQueue.accountId, this.accountId), eq(joinQueue.status, 'FAILED')))
+      .orderBy(desc(joinQueue.failedAt))
+      .limit(1);
+    return row?.failedAt ?? null;
   }
 
   private async estimateNextJoinAt(policy: JoinPolicy = policyFor('STEADY', true)): Promise<string | null> {

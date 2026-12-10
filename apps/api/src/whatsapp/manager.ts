@@ -10,7 +10,7 @@ import { copyFile, cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { and, asc, eq, gte, inArray } from 'drizzle-orm';
-import { db } from '../db/client.js';
+import { db, withBusyRetry } from '../db/client.js';
 import { groups, operationalLogs, whatsappAccounts } from '../db/schema.js';
 import { config } from '../config.js';
 import { ScannerService } from '../scanner/service.js';
@@ -33,6 +33,21 @@ export type WhatsAppStatus = {
 
 const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+/**
+ * A Baileys query can stay pending across a socket flap. The join queue holds
+ * a processing lock while it awaits one, so an unbounded wait would stop every
+ * later join for the account.
+ */
+const JOIN_ACCEPT_TIMEOUT_MS = 60_000;
+function withJoinTimeout<T>(promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('WhatsApp timed out while accepting the invite. Try again later.')), JOIN_ACCEPT_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 // A fallback is kept for an offline machine. The normal path obtains the
 // current public WhatsApp Web revision with a strict timeout before linking.
 const whatsappWebVersion: [number, number, number] = [2, 3000, 1043857760];
@@ -542,8 +557,9 @@ export class WhatsAppManager {
         .filter((value): value is string => typeof value === 'string'),
     );
     // One transaction for the whole sync: a few hundred autocommitted upserts
-    // made group refreshes (and every "Edit campaign") wait on the disk.
-    await db.transaction(async (tx) => {
+    // made group refreshes (and every "Edit campaign") wait on the disk. Retry
+    // the whole sync when the other account's session holds the write lock.
+    await withBusyRetry(() => db.transaction(async (tx) => {
       for (const group of metadata) {
         const isAdmin = group.participants === undefined
           ? undefined
@@ -569,7 +585,7 @@ export class WhatsAppManager {
           },
         });
       }
-    });
+    }));
   }
 
   public async joinGroup(inviteCode: string, policy: JoinPolicy = DEFAULT_JOIN_POLICY, quietBlocks: QuietBlock[] = []): Promise<string> {
@@ -595,8 +611,13 @@ export class WhatsAppManager {
       }
       // The quiet wait can cross the end of the daytime window.
       if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
-      const groupJid = await this.socket.groupAcceptInvite(inviteCode);
+      const groupJid = await withJoinTimeout(this.socket.groupAcceptInvite(inviteCode));
       if (!groupJid) throw new Error('WhatsApp did not confirm that the group was joined.');
+      // Record the join before the slower group sync: the invite has already
+      // been accepted, so a database hiccup here must never make the queue
+      // retry (and re-join) the same group.
+      await recordJoin(this.accountId, groupJid);
+      let groupName = groupJid;
       try {
         await this.syncGroups();
       } catch (error) {
@@ -605,14 +626,22 @@ export class WhatsAppManager {
         // the group row so the list stays current; the next sync fills in its
         // name when the connection settles.
         this.logger.warn({ err: error, groupJid }, 'Group joined, but the follow-up group sync failed; recording the group without its name');
-        await this.upsertGroups([{ id: groupJid }]);
+        try {
+          await withBusyRetry(() => this.upsertGroups([{ id: groupJid }]));
+        } catch (syncError) {
+          this.logger.warn({ err: syncError, groupJid }, 'Could not record the joined group; the next sync will add it');
+        }
       }
-      await db.update(groups).set({ joinedAt: new Date().toISOString() }).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid)));
-      const [group] = await db.select({ name: groups.name }).from(groups).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))).limit(1);
-      if (group) {
-        for (const listener of this.groupJoinListeners) void listener({ jid: groupJid, name: group.name });
+      try {
+        await withBusyRetry(() => db.update(groups).set({ joinedAt: new Date().toISOString() })
+          .where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))));
+        const [group] = await db.select({ name: groups.name }).from(groups)
+          .where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))).limit(1);
+        if (group) groupName = group.name;
+      } catch (error) {
+        this.logger.warn({ err: error, groupJid }, 'Could not stamp the joined group; the next sync will update it');
       }
-      await recordJoin(this.accountId, groupJid);
+      for (const listener of this.groupJoinListeners) void listener({ jid: groupJid, name: groupName });
       this.logger.info({ groupJid }, 'Joined WhatsApp group from an explicitly selected invite link');
       return groupJid;
     });
@@ -620,9 +649,22 @@ export class WhatsAppManager {
     return run;
   }
 
+  /** Which group an invite code points at, without joining it. */
+  public async getInviteInfo(inviteCode: string): Promise<{ groupJid: string; groupName: string | null }> {
+    const socket = this.socket;
+    if (!socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
+    const info = await socket.groupGetInviteInfo(inviteCode);
+    if (!info?.id) throw new Error('WhatsApp did not return the group for this invite link.');
+    return { groupJid: info.id, groupName: info.subject ?? null };
+  }
+
   public async getGroupInviteLink(groupJid: string): Promise<string> {
     if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
     const inviteCode = await this.socket.groupInviteCode(groupJid);
+    // Baileys resolves `undefined` for a group it cannot hand out a link for
+    // (for example, the account lost admin there). Caching that as a URL made
+    // the onboarding queue try to join "…/undefined".
+    if (!inviteCode) throw new Error('WhatsApp did not return an invite link for this group.');
     return `https://chat.whatsapp.com/${inviteCode}`;
   }
 
