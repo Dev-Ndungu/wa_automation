@@ -56,9 +56,11 @@ following fixed, non-configurable precautions:
   120–360 minute grace period before their first campaign message.
 - Failed connection attempts back off on a widening ladder and then keep
   retrying at the slowest rung (one attempt every 5–15 minutes), so a transient
-  network drop never leaves the account offline for hours. A refused (403) or
-  logged-out session is different: it stops automatically, because retrying a
-  rejected session cannot succeed.
+  network drop never leaves the account offline for hours. When the internet
+  returns, “Reconnect now” on the dashboard retries the saved session
+  immediately: the phone is still linked, so no QR scan is needed. A refused
+  (403) or logged-out session is different: it stops automatically, because
+  retrying a rejected session cannot succeed, and needs a fresh link.
 - The dashboard reports how long the account has been offline today. Sending
   pauses while the account is disconnected, so a campaign that looks slow is
   usually waiting for the connection, not for its own pacing.

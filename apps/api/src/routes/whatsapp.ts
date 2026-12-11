@@ -22,6 +22,9 @@ export function whatsappRoutes(accounts: AccountService) {
       return { ...status, offlineTodaySeconds, warning: runtime.campaigns.getCircuitWarning() };
     });
     app.post('/api/whatsapp/link', async (request) => (await accounts.get(accountIdFrom(request))).whatsapp.requestLink());
+    // Retry the stored session immediately; unlike link, this never starts a
+    // fresh QR flow while the linked device credentials are still available.
+    app.post('/api/whatsapp/reconnect', async (request) => (await accounts.get(accountIdFrom(request))).whatsapp.reconnect());
     app.post('/api/whatsapp/disconnect', async (request) => { const manager = (await accounts.get(accountIdFrom(request))).whatsapp; await manager.disconnect(); return manager.getStatus(); });
     app.post('/api/whatsapp/relink', async (request) => { const manager = (await accounts.get(accountIdFrom(request))).whatsapp; await manager.relink(); return manager.getStatus(); });
     app.post('/api/whatsapp/sync-groups', async (request) => ({ count: await (await accounts.get(accountIdFrom(request))).whatsapp.syncGroups() }));

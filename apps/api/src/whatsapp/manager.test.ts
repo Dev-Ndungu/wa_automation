@@ -81,6 +81,8 @@ type ManagerInternals = {
   reconnectTimer: NodeJS.Timeout | null;
   needsFreshLink: boolean;
   disconnectedAtMs: number | null;
+  skipRestoreNextConnect: boolean;
+  start: () => Promise<void>;
   socket: unknown;
   scheduleReconnect: () => void;
   markDisconnected: () => void;
@@ -105,6 +107,51 @@ test('a repeated close keeps retrying at the slowest reconnect tier instead of s
   assert.match(String(internals.status.error), /attempt 5/);
   assert.match(String(internals.status.error), /about (5|6|7|8|9|1[0-5]) minutes/, 'the wait must stay inside the slowest tier (300-900s)');
   clearTimeout(internals.reconnectTimer!);
+});
+
+test('manual reconnect reuses the saved session and skips the backoff ladder', async () => {
+  // After an internet outage the phone is still linked. Reconnecting now must
+  // retry the stored credentials instead of opening a fresh QR flow, and must
+  // cancel a pending automatic attempt so the operator does not have to wait.
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const authDir = await mkdtemp(join(tmpdir(), 'wa-manager-reconnect-now-'));
+  await writeFile(join(authDir, 'creds.json'), JSON.stringify({ registered: true, me: { id: '111:1@s.whatsapp.net' } }));
+  try {
+    const manager = new WhatsAppManager(loggerStub, {} as never, authDir, 'main');
+    const internals = internalsOf(manager);
+    internals.status.state = 'DISCONNECTED';
+    internals.consecutiveCloses = 4;
+    internals.reconnectTimer = setTimeout(() => {}, 60_000);
+    let starts = 0;
+    internals.start = async () => { starts += 1; };
+
+    await manager.reconnect();
+
+    assert.equal(starts, 1, 'the manual action must start the connection immediately');
+    assert.equal(internals.consecutiveCloses, 0, 'a manual action resets the automatic ladder');
+    assert.equal(internals.reconnectTimer, null, 'a pending automatic retry must be cancelled');
+    assert.equal(internals.skipRestoreNextConnect, false, 'the stored session must remain eligible');
+    assert.equal(internals.status.state, 'CONNECTING');
+    assert.ok(existsSync(join(authDir, 'creds.json')), 'reconnecting must not clear the linked credentials');
+  } finally {
+    await rm(authDir, { recursive: true, force: true });
+  }
+});
+
+test('manual reconnect is a no-op while the account is already connected', async () => {
+  const manager = new WhatsAppManager(loggerStub, {} as never, '/tmp/wa-manager-reconnect-now-test', 'main');
+  const internals = internalsOf(manager);
+  internals.status.state = 'CONNECTED';
+  let starts = 0;
+  internals.start = async () => { starts += 1; };
+
+  await manager.reconnect();
+
+  assert.equal(starts, 0);
+  assert.equal(internals.status.state, 'CONNECTED');
 });
 
 test('a 403 close still stops automatic reconnection', async () => {

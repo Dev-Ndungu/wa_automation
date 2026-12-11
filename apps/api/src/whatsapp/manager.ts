@@ -668,11 +668,37 @@ export class WhatsAppManager {
     return `https://chat.whatsapp.com/${inviteCode}`;
   }
 
+  /**
+   * Retry now with the stored session instead of waiting for the automatic
+   * backoff. This is the recovery path after the internet returns: the phone
+   * is still linked, so a reconnect must never cost a QR scan. Only a session
+   * WhatsApp actually rejected, or a device with no saved session at all,
+   * falls back to the normal link flow.
+   */
+  public async reconnect(): Promise<WhatsAppStatus> {
+    if (this.status.state === 'CONNECTED') return this.getStatus();
+    const rejected = this.status.state === 'LOGGED_OUT' || this.needsFreshLink;
+    if (rejected || (!this.hasSavedSession() && !this.hasRecoverableSession())) {
+      return this.requestLink();
+    }
+    // Let an in-flight automatic attempt finish first: start() returns that
+    // same promise, so a manual retry would otherwise be a no-op.
+    if (this.connectPromise) {
+      await this.connectPromise;
+      if (this.getStatus().state === 'CONNECTED') return this.getStatus();
+    }
+    await this.disconnect();
+    this.skipRestoreNextConnect = false;
+    this.setStatus({ state: 'CONNECTING', qrDataUrl: null, error: null, reconnectAttempt: 0 });
+    await this.start();
+    return this.getStatus();
+  }
+
   public async disconnect(): Promise<void> {
     this.requestedDisconnect = true;
     // A deliberate disconnect is not part of the automatic-close streak.
     this.consecutiveCloses = 0;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     const socket = this.socket;
     this.socket = null;
     if (socket) {
