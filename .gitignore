@@ -7,3 +7,4 @@ whatsapp-auth/
 apps/api/drizzle/
 coverage/
 *.log
+accounts/

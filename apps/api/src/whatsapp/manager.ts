@@ -1,17 +1,22 @@
-import makeWASocket, { Browsers, DisconnectReason, fetchLatestWaWebVersion, useMultiFileAuthState } from '@whiskeysockets/baileys';
-import type { ConnectionState, GroupMetadata, WASocket } from '@whiskeysockets/baileys';
+import makeWASocket, { Browsers, DisconnectReason, fetchLatestWaWebVersion, generateMessageID, jidDecode, useMultiFileAuthState } from '@whiskeysockets/baileys';
+import type { BinaryNode, ConnectionState, GroupMetadata, proto, WASocket } from '@whiskeysockets/baileys';
+import { buildGroupStatusInner, createGroupStatusWrapper, GROUP_STATUS_META } from './group-status.js';
+import type { GroupStatusContent, GroupStatusSecretMode } from './group-status.js';
+import { buildStatusAck } from './status-ack.js';
 import type { FastifyBaseLogger } from 'fastify';
 import QRCode from 'qrcode';
 import { existsSync, readFileSync } from 'node:fs';
-import { cp, mkdir, rm } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
-import { db } from '../db/client.js';
-import { groups, whatsappAccounts } from '../db/schema.js';
+import { and, asc, eq, gte, inArray } from 'drizzle-orm';
+import { db, withBusyRetry } from '../db/client.js';
+import { groups, operationalLogs, whatsappAccounts } from '../db/schema.js';
 import { config } from '../config.js';
 import { ScannerService } from '../scanner/service.js';
-import { burstJoinDenied, dailyJoinDenied, drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, joinsInWindow, joinsToday, lastJoinAt, recordJoin, RECONNECT_BACKOFF_TIERS, requiredJoinDelaySeconds } from '../safety/limits.js';
+import { drawReconnectBackoffSeconds, JOIN_BURST, JOIN_DAILY_LIMIT, JOIN_PACING, joinsInWindow, joinsToday, lastJoinAt, millisecondsUntilJoinWindowOpens, recordJoin, RECONNECT_BACKOFF_TIERS } from '../safety/limits.js';
+import { dailyJoinGoal, type JoinPolicy } from '../onboarding/policy.js';
+import { insideQuietBlocks, millisecondsUntilQuietBlockEnds, type QuietBlock } from '../joins/service.js';
 
 export type WhatsAppStatus = {
   state: 'DISCONNECTED' | 'CONNECTING' | 'QR_READY' | 'CONNECTED' | 'LOGGED_OUT';
@@ -19,10 +24,30 @@ export type WhatsAppStatus = {
   lastConnectedAt: string | null;
   qrDataUrl: string | null;
   error: string | null;
+  // Availability, so an operator can tell "sending slowly" from "not connected".
+  connectedSince: string | null;
+  lastDisconnectAt: string | null;
+  offlineTodaySeconds: number;
+  reconnectAttempt: number;
 };
 
 const now = () => new Date().toISOString();
 const wait = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+/**
+ * A Baileys query can stay pending across a socket flap. The join queue holds
+ * a processing lock while it awaits one, so an unbounded wait would stop every
+ * later join for the account.
+ */
+const JOIN_ACCEPT_TIMEOUT_MS = 60_000;
+function withJoinTimeout<T>(promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('WhatsApp timed out while accepting the invite. Try again later.')), JOIN_ACCEPT_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 // A fallback is kept for an offline machine. The normal path obtains the
 // current public WhatsApp Web revision with a strict timeout before linking.
 const whatsappWebVersion: [number, number, number] = [2, 3000, 1043857760];
@@ -32,7 +57,20 @@ const whatsappWebVersion: [number, number, number] = [2, 3000, 1043857760];
 // an ordinary WhatsApp Web link and removes the most obvious self-report.
 const whatsappBrowser = Browsers.macOS('Safari');
 
+/** The manual/default join policy: the existing frozen limits. */
+const DEFAULT_JOIN_POLICY: JoinPolicy = {
+  dailyCap: JOIN_DAILY_LIMIT,
+  burst: { limit: JOIN_BURST.limit, windowMinutes: JOIN_BURST.windowMinutes },
+  gapSeconds: { min: JOIN_PACING.minSeconds, max: JOIN_PACING.maxSeconds },
+  quietBlocks: { count: [0, 0], minutes: [0, 0] },
+};
+
 export class WhatsAppManager {
+  private static readonly AUTH_MIRROR_INTERVAL_MS = 5 * 60_000;
+
+  private readonly groupStatusWrapper = createGroupStatusWrapper();
+  // Message ID -> wrapped envelope, for rc14's getMessage retry fallback.
+  private readonly statusRetryMessages = new Map<string, proto.IMessage>();
   private socket: WASocket | null = null;
   private connectPromise: Promise<void> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -52,7 +90,10 @@ export class WhatsAppManager {
   // the anti-restriction reconnect ladder on a session that never existed.
   private qrWasShown = false;
   private requestedDisconnect = false;
-  private status: WhatsAppStatus = { state: 'DISCONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null };
+  private status: WhatsAppStatus = {
+    state: 'DISCONNECTED', phone: null, lastConnectedAt: null, qrDataUrl: null, error: null,
+    connectedSince: null, lastDisconnectAt: null, offlineTodaySeconds: 0, reconnectAttempt: 0,
+  };
   private listeners = new Set<(status: WhatsAppStatus) => void>();
   private groupJoinListeners = new Set<(group: { jid: string; name: string }) => void | Promise<void>>();
   private readonly authDir: string;
@@ -64,9 +105,20 @@ export class WhatsAppManager {
   // Reading it (in addition to the per-account folder) keeps sessions
   // recoverable after an upgrade without forcing a new QR pairing.
   private readonly legacyAuthBackupDir: string | null;
-  private authSnapshotPromise: Promise<void> = Promise.resolve();
+  private authMirrorTimer: NodeJS.Timeout | null = null;
+  private authMirrorPromise: Promise<void> = Promise.resolve();
+  // Credential file names discovered once: re-listing the live auth folder on
+  // every credentials update would scan hundreds of thousands of key files.
+  private authCredentialFileNames: string[] | null = null;
   // Serializes manual join attempts so pacing limits always hold across them.
   private joinQueue: Promise<void> = Promise.resolve();
+  // Availability accounting: how long this process has seen the account offline
+  // today (UTC, matching the daily send budgets) and when the current outage began.
+  private offlineMsToday = 0;
+  private offlineDayKey = new Date().toISOString().slice(0, 10);
+  private disconnectedAtMs: number | null = null;
+  // Outage events are logged so "offline today" survives a restart.
+  private offlineLogChain: Promise<void> = Promise.resolve();
 
   public constructor(private readonly logger: FastifyBaseLogger, private readonly scanner: ScannerService, authDir = config.WHATSAPP_AUTH_DIR, private readonly accountId = 'main') {
     this.authDir = authDir;
@@ -74,7 +126,9 @@ export class WhatsAppManager {
     this.legacyAuthBackupDir = accountId === 'main' ? resolve(dirname(config.DATABASE_PATH), 'whatsapp-auth-backup') : null;
   }
 
-  public getStatus(): WhatsAppStatus { return { ...this.status }; }
+  public getStatus(): WhatsAppStatus {
+    return { ...this.status, offlineTodaySeconds: this.processOfflineSecondsToday() };
+  }
   public getSocket(): WASocket | null { return this.socket; }
   public subscribe(listener: (status: WhatsAppStatus) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   public subscribeGroupJoined(listener: (group: { jid: string; name: string }) => void | Promise<void>): () => void {
@@ -154,6 +208,85 @@ export class WhatsAppManager {
     for (const listener of this.listeners) listener(this.getStatus());
   }
 
+  /**
+   * This process's own offline tally for the current UTC day: the accumulator
+   * is rolled over at the day boundary, and a still-open outage is counted up
+   * to now. It is a best-effort figure for synchronous callers; the status
+   * endpoint uses offlineSecondsToday(), which also covers outages that
+   * happened before this process started.
+   */
+  private processOfflineSecondsToday(): number {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    if (dayKey !== this.offlineDayKey) {
+      this.offlineDayKey = dayKey;
+      this.offlineMsToday = 0;
+    }
+    const openMs = this.disconnectedAtMs === null ? 0 : Math.max(0, Date.now() - this.disconnectedAtMs);
+    return Math.round((this.offlineMsToday + openMs) / 1_000);
+  }
+
+  /** Start (or keep) the outage clock; repeated closes in one outage must not double-count. */
+  private markDisconnected(): void {
+    if (this.disconnectedAtMs !== null) return;
+    this.disconnectedAtMs = Date.now();
+    this.logAvailability('whatsapp.disconnected');
+  }
+
+  /** Close the outage clock and fold its duration into today's offline total. */
+  private markConnected(): void {
+    const dayKey = new Date().toISOString().slice(0, 10);
+    if (dayKey !== this.offlineDayKey) {
+      this.offlineDayKey = dayKey;
+      this.offlineMsToday = 0;
+    }
+    if (this.disconnectedAtMs !== null) {
+      this.offlineMsToday += Math.max(0, Date.now() - this.disconnectedAtMs);
+      this.disconnectedAtMs = null;
+      this.logAvailability('whatsapp.connected');
+    }
+  }
+
+  /** Write an availability event; a logging failure must never break the connection. */
+  private logAvailability(event: 'whatsapp.disconnected' | 'whatsapp.connected'): void {
+    const at = new Date().toISOString();
+    const entry = { id: randomUUID(), level: 'info' as const, event, details: JSON.stringify({ accountId: this.accountId }), createdAt: at };
+    this.offlineLogChain = this.offlineLogChain
+      .then(() => db.insert(operationalLogs).values(entry))
+      .then(() => undefined, (error: unknown) => {
+        this.logger.warn({ err: error, accountId: this.accountId }, 'Unable to record an availability event');
+      });
+  }
+
+  /**
+   * Authoritative offline seconds for today, derived from the logged
+   * availability events so it survives restarts (including an outage that
+   * started or ended before this process did) and counts any open outage up to
+   * now. The in-memory figure in getStatus is only a fallback for callers that
+   * cannot await.
+   */
+  public async offlineSecondsToday(): Promise<number> {
+    const dayStart = `${new Date().toISOString().slice(0, 10)}T00:00:00.000Z`;
+    const rows = await db.select({ event: operationalLogs.event, createdAt: operationalLogs.createdAt })
+      .from(operationalLogs)
+      .where(and(
+        gte(operationalLogs.createdAt, dayStart),
+        eq(operationalLogs.details, JSON.stringify({ accountId: this.accountId })),
+        inArray(operationalLogs.event, ['whatsapp.disconnected', 'whatsapp.connected']),
+      ))
+      .orderBy(asc(operationalLogs.createdAt));
+    let openMs: number | null = null;
+    let totalMs = 0;
+    for (const row of rows) {
+      if (row.event === 'whatsapp.disconnected') { openMs ??= Date.parse(row.createdAt); continue; }
+      if (openMs !== null) {
+        totalMs += Math.max(0, Date.parse(row.createdAt) - openMs);
+        openMs = null;
+      }
+    }
+    if (openMs !== null) totalMs += Math.max(0, Date.now() - openMs);
+    return Math.round(totalMs / 1_000);
+  }
+
   public async start(): Promise<void> {
     if (this.connectPromise) return this.connectPromise;
     this.requestedDisconnect = false;
@@ -184,8 +317,21 @@ export class WhatsAppManager {
         syncFullHistory: false,
         logger: this.logger as never,
         generateHighQualityLinkPreview: false,
+        // Keep rc14's retry cache for ordinary campaign messages. For status
+        // messages we overwrite the cached entry with the wrapped envelope after
+        // relay; rc14's retry branch bypasses patchMessageBeforeSending and
+        // cannot attach the plaintext meta node (known limitation).
+        enableRecentMessageCache: true,
+        getMessage: async (key) => this.statusRetryMessage(key),
+        patchMessageBeforeSending: async (message) => this.groupStatusWrapper.patch(message),
       });
       this.socket = socket;
+      // rc14 registers no CB:status handler. Without an ack the server can
+      // close the stream after ~50 minutes of group-status traffic, so
+      // acknowledge top-level status stanzas as they arrive.
+      (socket.ws as unknown as { on(event: string, listener: (node: BinaryNode) => void): void }).on('CB:status', (node) => {
+        void this.ackStatusStanza(socket, node);
+      });
       socket.ev.on('creds.update', () => {
         void saveCreds().then(() => this.queueAuthSnapshot()).catch((error: unknown) => {
           this.logger.error({ err: error }, 'Unable to save WhatsApp credentials');
@@ -227,7 +373,8 @@ export class WhatsAppManager {
       // tight loop: the same backoff ladder as a dropped connection applies.
       this.socket = null;
       this.logger.error({ err: error }, 'Unable to open the WhatsApp connection');
-      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Could not open WhatsApp. Check the internet connection, then press Link WhatsApp.' });
+      this.markDisconnected();
+      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Could not open WhatsApp. Check the internet connection; automatic reconnection keeps retrying.' });
       if (!this.requestedDisconnect) this.scheduleReconnect();
     }
   }
@@ -247,7 +394,8 @@ export class WhatsAppManager {
         // The fresh pairing completed: backup restoration is allowed again.
         this.skipRestoreNextConnect = false;
         const phone = socket.user?.id?.split(':')[0] ?? null;
-        this.setStatus({ state: 'CONNECTED', phone, lastConnectedAt: now(), qrDataUrl: null, error: null });
+        this.markConnected();
+        this.setStatus({ state: 'CONNECTED', phone, lastConnectedAt: now(), connectedSince: now(), qrDataUrl: null, error: null, reconnectAttempt: 0 });
         this.logger.info({ phone }, 'WhatsApp connected');
         try {
           if (phone) await db.update(whatsappAccounts).set({ phone, updatedAt: now() }).where(eq(whatsappAccounts.id, this.accountId));
@@ -266,6 +414,8 @@ export class WhatsAppManager {
         const code = (update.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
         const loggedOut = code === DisconnectReason.loggedOut;
         this.socket = null;
+        this.markDisconnected();
+        this.setStatus({ lastDisconnectAt: now() });
         if (this.requestedDisconnect) {
           this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null });
           return;
@@ -287,9 +437,9 @@ export class WhatsAppManager {
         }
         // The socket only ever showed a pairing QR: the server-issued refs ran
         // out before anyone scanned. That is not a failing session and must
-        // not escalate the reconnect ladder (or stop it after a few rounds).
-        // Regenerate a fresh QR after a short pause and keep doing so until
-        // the phone actually scans one — an on-screen QR is then always live.
+        // not escalate the reconnect ladder. Regenerate a fresh QR after a
+        // short pause and keep doing so until the phone actually scans one — an
+        // on-screen QR is then always live.
         if (this.qrWasShown) {
           this.qrWasShown = false;
           this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'The QR expired before it was scanned. A fresh one is being generated.' });
@@ -305,30 +455,91 @@ export class WhatsAppManager {
   }
 
   /**
-   * Escalate the wait with every consecutive unrequested close (frozen tiers,
-   * see safety/limits.ts) so a rejected or restricted session is never
-   * hammered by automatic reconnect attempts.
+   * Wait longer with every consecutive unrequested close (frozen tiers, see
+   * safety/limits.ts) and then hold at the slowest tier. Automatic reconnection
+   * never gives up on a transient drop — one attempt every 5–15 minutes cannot
+   * hammer a server, and abandoning the session is what used to leave the
+   * account offline for hours. Sessions WhatsApp actually rejected are stopped
+   * earlier in handleConnectionUpdate, where retrying cannot help.
    */
   private scheduleReconnect(): void {
     this.consecutiveCloses += 1;
     const backoffSeconds = drawReconnectBackoffSeconds(this.consecutiveCloses);
-    if (backoffSeconds === null) {
-      this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: 'Connection lost repeatedly; automatic reconnect stopped. Press Link WhatsApp to reconnect.' });
-      this.logger.warn({ closes: this.consecutiveCloses }, 'WhatsApp disconnected repeatedly; automatic reconnect stopped');
-      return;
-    }
     const waitLabel = backoffSeconds < 60 ? `${backoffSeconds} seconds` : `about ${Math.round(backoffSeconds / 60)} minutes`;
-    this.setStatus({ state: 'DISCONNECTED', qrDataUrl: null, error: `Connection lost; reconnecting in ${waitLabel}.` });
+    this.setStatus({
+      state: 'DISCONNECTED', qrDataUrl: null, reconnectAttempt: this.consecutiveCloses,
+      error: `Connection lost; reconnecting in ${waitLabel} (attempt ${this.consecutiveCloses}).`,
+    });
     this.logger.warn({ closes: this.consecutiveCloses, backoffSeconds }, 'WhatsApp disconnected; scheduling reconnect');
     this.reconnectTimer = setTimeout(() => void this.start(), backoffSeconds * 1_000);
   }
 
   public async syncGroups(): Promise<number> {
+    const jids = await this.participatingGroupJids();
+    this.logger.info({ groups: jids.length }, 'WhatsApp group sync completed');
+    return jids.length;
+  }
+
+  /**
+   * Live group JIDs the account participates in. Also refreshes the local group
+   * cache so targetAllGroups reconciliation sees names and exclusions.
+   */
+  public async participatingGroupJids(): Promise<string[]> {
     if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
     const available = await this.socket.groupFetchAllParticipating();
     await this.upsertGroups(Object.values(available));
-    this.logger.info({ groups: Object.keys(available).length }, 'WhatsApp group sync completed');
-    return Object.keys(available).length;
+    return Object.keys(available);
+  }
+
+  /** Post a 24-hour status visible only to the members of one group. */
+  public async sendGroupStatus(
+    groupJid: string,
+    content: GroupStatusContent,
+    options: { messageSecret?: GroupStatusSecretMode } = {},
+  ): Promise<void> {
+    if (!groupJid.endsWith('@g.us')) throw new Error('Group statuses can only be posted to a group.');
+    if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
+    const inner = await buildGroupStatusInner(content, { upload: this.socket.waUploadToServer, logger: this.logger });
+    this.groupStatusWrapper.mark(inner, options.messageSecret);
+    const messageId = generateMessageID();
+    // Cache the wrapped envelope before relaying: rc14's retry branch skips
+    // the patch and asks getMessage for the original message. The wrapper is
+    // recovered here; the plaintext meta node cannot be attached on retries.
+    const envelope = this.groupStatusWrapper.patch(inner);
+    this.statusRetryMessages.set(messageId, envelope);
+    if (this.statusRetryMessages.size > 2000) {
+      const oldest = this.statusRetryMessages.keys().next().value;
+      if (oldest) this.statusRetryMessages.delete(oldest);
+    }
+    // Relay the inner message, never a pre-built wrapper: getMediaType must see
+    // the top-level image/video so the <enc mediatype> attribute is set before
+    // the patch wraps it into groupStatusMessageV2.
+    await this.socket.relayMessage(groupJid, inner, {
+      messageId,
+      additionalNodes: [GROUP_STATUS_META],
+    });
+    // rc14 caches the raw inner message during relay. Replace that entry with
+    // the wrapped envelope so a retry resends a status-shaped payload; the
+    // plaintext meta node still cannot be attached on retries.
+    const retryManager = (this.socket as unknown as {
+      messageRetryManager?: { addRecentMessage: (to: string, id: string, message: proto.IMessage) => void };
+    }).messageRetryManager;
+    retryManager?.addRecentMessage(groupJid, messageId, envelope);
+  }
+
+  /** rc14 retry fallback: return the wrapped envelope for a status message ID. */
+  private async statusRetryMessage(key: proto.IMessageKey): Promise<proto.IMessage | undefined> {
+    return key.id ? this.statusRetryMessages.get(key.id) : undefined;
+  }
+
+  private async ackStatusStanza(socket: WASocket, node: BinaryNode): Promise<void> {
+    try {
+      const sendNode = (socket as unknown as { sendNode?: (node: BinaryNode) => Promise<void> }).sendNode;
+      if (!sendNode) return;
+      await sendNode(buildStatusAck(node));
+    } catch (error) {
+      this.logger.warn({ err: error }, 'Unable to acknowledge a WhatsApp status stanza');
+    }
   }
 
   /**
@@ -336,34 +547,77 @@ export class WhatsAppManager {
    * Name and description are only overwritten when WhatsApp provides them, so
    * a partial event (for example groups.update) can never blank a known name.
    */
-  private async upsertGroups(metadata: Array<{ id: string; subject?: string; desc?: string }>): Promise<void> {
+  private async upsertGroups(metadata: Array<{ id: string; subject?: string; desc?: string; linkedParent?: string; participants?: Array<{ id: string; admin?: string | null }> }>): Promise<void> {
+    if (metadata.length === 0) return;
     const syncedAt = now();
-    for (const group of metadata) {
-      await db.insert(groups).values({
-        id: randomUUID(), accountId: this.accountId, whatsappGroupJid: group.id, name: group.subject || group.id, description: group.desc ?? null,
-        isTarget: false, isScannerEnabled: true, isExcluded: false, lastSyncedAt: syncedAt, createdAt: syncedAt, updatedAt: syncedAt,
-      }).onConflictDoUpdate({
-        target: [groups.accountId, groups.whatsappGroupJid],
-        set: {
-          ...(group.subject !== undefined ? { name: group.subject } : {}),
-          ...(group.desc !== undefined ? { description: group.desc } : {}),
-          lastSyncedAt: syncedAt, updatedAt: syncedAt,
-        },
-      });
-    }
+    const meUsers = new Set(
+      [this.socket?.user?.id, this.socket?.user?.lid]
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => jidDecode(value)?.user)
+        .filter((value): value is string => typeof value === 'string'),
+    );
+    // One transaction for the whole sync: a few hundred autocommitted upserts
+    // made group refreshes (and every "Edit campaign") wait on the disk. Retry
+    // the whole sync when the other account's session holds the write lock.
+    await withBusyRetry(() => db.transaction(async (tx) => {
+      for (const group of metadata) {
+        const isAdmin = group.participants === undefined
+          ? undefined
+          : group.participants.some((participant) => {
+              const user = jidDecode(participant.id)?.user;
+              return typeof user === 'string'
+                && meUsers.has(user)
+                && (participant.admin === 'admin' || participant.admin === 'superadmin');
+            });
+        await tx.insert(groups).values({
+          id: randomUUID(), accountId: this.accountId, whatsappGroupJid: group.id, name: group.subject || group.id, description: group.desc ?? null,
+          communityParentJid: group.linkedParent ?? null,
+          isAdmin: isAdmin ?? false,
+          isTarget: false, isScannerEnabled: true, isExcluded: false, lastSyncedAt: syncedAt, createdAt: syncedAt, updatedAt: syncedAt,
+        }).onConflictDoUpdate({
+          target: [groups.accountId, groups.whatsappGroupJid],
+          set: {
+            ...(group.subject !== undefined ? { name: group.subject } : {}),
+            ...(group.desc !== undefined ? { description: group.desc } : {}),
+            ...(group.linkedParent !== undefined ? { communityParentJid: group.linkedParent } : {}),
+            ...(isAdmin !== undefined ? { isAdmin } : {}),
+            lastSyncedAt: syncedAt, updatedAt: syncedAt,
+          },
+        });
+      }
+    }));
   }
 
-  public async joinGroup(inviteCode: string): Promise<string> {
+  public async joinGroup(inviteCode: string, policy: JoinPolicy = DEFAULT_JOIN_POLICY, quietBlocks: QuietBlock[] = []): Promise<string> {
     const run = this.joinQueue.then(async () => {
       if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
-      if (burstJoinDenied(await joinsInWindow(this.accountId, JOIN_BURST.windowMinutes * 60_000))) throw new Error(`Join limit reached: at most ${JOIN_BURST.limit} joins per ${JOIN_BURST.windowMinutes} minutes. Try again later.`);
-      if (dailyJoinDenied(await joinsToday(this.accountId))) throw new Error(`Daily join limit reached: at most ${JOIN_DAILY_LIMIT} joins per day. Try again tomorrow.`);
-      // Random wait between joins is built in (see safety/limits.ts); the queue
-      // wait below is the only place joins are throttled.
-      const required = requiredJoinDelaySeconds(await lastJoinAt(this.accountId));
-      if (required > 0) await wait(required * 1_000);
-      const groupJid = await this.socket.groupAcceptInvite(inviteCode);
+      if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
+      if (await joinsInWindow(this.accountId, policy.burst.windowMinutes * 60_000) >= policy.burst.limit) throw new Error(`Join limit reached: at most ${policy.burst.limit} joins per ${policy.burst.windowMinutes} minutes. Try again later.`);
+      const dailyGoal = dailyJoinGoal(policy, this.accountId);
+      if (await joinsToday(this.accountId) >= dailyGoal) throw new Error(`Daily join limit reached: at most ${dailyGoal} joins per day. Try again tomorrow.`);
+      // Random wait between joins is built into the policy; the queue wait
+      // below is the only place joins are throttled.
+      const last = await lastJoinAt(this.accountId);
+      if (last) {
+        const target = policy.gapSeconds.min + Math.random() * (policy.gapSeconds.max - policy.gapSeconds.min);
+        const elapsed = (Date.now() - Date.parse(last)) / 1_000;
+        const required = Math.max(0, Math.round(target - elapsed));
+        if (required > 0) await wait(required * 1_000);
+      }
+      // A wait may have carried the join into a drawn quiet block. Hold the
+      // invite until the block ends rather than joining inside it.
+      while (insideQuietBlocks(quietBlocks)) {
+        await wait(Math.max(1_000, Math.min(millisecondsUntilQuietBlockEnds(quietBlocks), 3_600_000)));
+      }
+      // The quiet wait can cross the end of the daytime window.
+      if (millisecondsUntilJoinWindowOpens() > 0) throw new Error('Joins are only allowed during the 06:00–23:00 East Africa daytime window. Try again later.');
+      const groupJid = await withJoinTimeout(this.socket.groupAcceptInvite(inviteCode));
       if (!groupJid) throw new Error('WhatsApp did not confirm that the group was joined.');
+      // Record the join before the slower group sync: the invite has already
+      // been accepted, so a database hiccup here must never make the queue
+      // retry (and re-join) the same group.
+      await recordJoin(this.accountId, groupJid);
+      let groupName = groupJid;
       try {
         await this.syncGroups();
       } catch (error) {
@@ -372,14 +626,22 @@ export class WhatsAppManager {
         // the group row so the list stays current; the next sync fills in its
         // name when the connection settles.
         this.logger.warn({ err: error, groupJid }, 'Group joined, but the follow-up group sync failed; recording the group without its name');
-        await this.upsertGroups([{ id: groupJid }]);
+        try {
+          await withBusyRetry(() => this.upsertGroups([{ id: groupJid }]));
+        } catch (syncError) {
+          this.logger.warn({ err: syncError, groupJid }, 'Could not record the joined group; the next sync will add it');
+        }
       }
-      await db.update(groups).set({ joinedAt: new Date().toISOString() }).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid)));
-      const [group] = await db.select({ name: groups.name }).from(groups).where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))).limit(1);
-      if (group) {
-        for (const listener of this.groupJoinListeners) void listener({ jid: groupJid, name: group.name });
+      try {
+        await withBusyRetry(() => db.update(groups).set({ joinedAt: new Date().toISOString() })
+          .where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))));
+        const [group] = await db.select({ name: groups.name }).from(groups)
+          .where(and(eq(groups.accountId, this.accountId), eq(groups.whatsappGroupJid, groupJid))).limit(1);
+        if (group) groupName = group.name;
+      } catch (error) {
+        this.logger.warn({ err: error, groupJid }, 'Could not stamp the joined group; the next sync will update it');
       }
-      await recordJoin(this.accountId, groupJid);
+      for (const listener of this.groupJoinListeners) void listener({ jid: groupJid, name: groupName });
       this.logger.info({ groupJid }, 'Joined WhatsApp group from an explicitly selected invite link');
       return groupJid;
     });
@@ -387,17 +649,56 @@ export class WhatsAppManager {
     return run;
   }
 
+  /** Which group an invite code points at, without joining it. */
+  public async getInviteInfo(inviteCode: string): Promise<{ groupJid: string; groupName: string | null }> {
+    const socket = this.socket;
+    if (!socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
+    const info = await socket.groupGetInviteInfo(inviteCode);
+    if (!info?.id) throw new Error('WhatsApp did not return the group for this invite link.');
+    return { groupJid: info.id, groupName: info.subject ?? null };
+  }
+
   public async getGroupInviteLink(groupJid: string): Promise<string> {
     if (!this.socket || this.status.state !== 'CONNECTED') throw new Error('WhatsApp is not connected.');
     const inviteCode = await this.socket.groupInviteCode(groupJid);
+    // Baileys resolves `undefined` for a group it cannot hand out a link for
+    // (for example, the account lost admin there). Caching that as a URL made
+    // the onboarding queue try to join "…/undefined".
+    if (!inviteCode) throw new Error('WhatsApp did not return an invite link for this group.');
     return `https://chat.whatsapp.com/${inviteCode}`;
+  }
+
+  /**
+   * Retry now with the stored session instead of waiting for the automatic
+   * backoff. This is the recovery path after the internet returns: the phone
+   * is still linked, so a reconnect must never cost a QR scan. Only a session
+   * WhatsApp actually rejected, or a device with no saved session at all,
+   * falls back to the normal link flow.
+   */
+  public async reconnect(): Promise<WhatsAppStatus> {
+    if (this.status.state === 'CONNECTED') return this.getStatus();
+    const rejected = this.status.state === 'LOGGED_OUT' || this.needsFreshLink;
+    if (rejected || (!this.hasSavedSession() && !this.hasRecoverableSession())) {
+      return this.requestLink();
+    }
+    // Let an in-flight automatic attempt finish first: start() returns that
+    // same promise, so a manual retry would otherwise be a no-op.
+    if (this.connectPromise) {
+      await this.connectPromise;
+      if (this.getStatus().state === 'CONNECTED') return this.getStatus();
+    }
+    await this.disconnect();
+    this.skipRestoreNextConnect = false;
+    this.setStatus({ state: 'CONNECTING', qrDataUrl: null, error: null, reconnectAttempt: 0 });
+    await this.start();
+    return this.getStatus();
   }
 
   public async disconnect(): Promise<void> {
     this.requestedDisconnect = true;
     // A deliberate disconnect is not part of the automatic-close streak.
     this.consecutiveCloses = 0;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     const socket = this.socket;
     this.socket = null;
     if (socket) {
@@ -425,8 +726,10 @@ export class WhatsAppManager {
     if (clearRejectedSession) {
       await rm(this.authDir, { recursive: true, force: true });
       await rm(this.authBackupDir, { recursive: true, force: true });
+      this.authCredentialFileNames = null;
     } else if (skipRestore && this.hasSavedSession()) {
       await rm(this.authDir, { recursive: true, force: true });
+      this.authCredentialFileNames = null;
     }
     await this.start();
   }
@@ -444,17 +747,90 @@ export class WhatsAppManager {
     }
   }
 
-  private queueAuthSnapshot(): Promise<void> {
-    this.authSnapshotPromise = this.authSnapshotPromise
+  /**
+   * Backups used to be a full `cp` of the live auth folder on every credentials
+   * update. Baileys stores one file per signal key, so that folder can hold
+   * hundreds of thousands of tiny files; repeatedly copying it saturated the
+   * disk and froze unrelated API requests for tens of seconds. The credentials
+   * that define a recoverable session are copied immediately (a handful of
+   * small files), while the key store is mirrored incrementally and at most
+   * once per AUTH_MIRROR_INTERVAL_MS.
+   */
+  private queueAuthSnapshot(): void {
+    void this.snapshotAuthCredentials();
+    if (this.authMirrorTimer) return;
+    this.authMirrorTimer = setTimeout(() => {
+      this.authMirrorTimer = null;
+      void this.mirrorAuthStore();
+    }, WhatsAppManager.AUTH_MIRROR_INTERVAL_MS);
+    // A pending backup must never hold the process open at shutdown.
+    this.authMirrorTimer.unref();
+  }
+
+  /** Copy only the small files that make a session recoverable. */
+  private async snapshotAuthCredentials(): Promise<void> {
+    try {
+      if (!this.hasSavedSession()) return;
+      await mkdir(this.authBackupDir, { recursive: true });
+      this.authCredentialFileNames ??= (await readdir(this.authDir))
+        .filter((name) => name === 'creds.json' || name.startsWith('app-state-sync'));
+      await Promise.all(this.authCredentialFileNames.map(async (name) => {
+        try {
+          await this.copyAuthFile(resolve(this.authDir, name), resolve(this.authBackupDir, name));
+        } catch (error) {
+          // A rotated app-state file can be absent; the next mirror picks it up.
+          this.logger.warn({ err: error, name }, 'Unable to copy a WhatsApp credential file');
+        }
+      }));
+    } catch (error) {
+      this.logger.error({ err: error }, 'Unable to back up WhatsApp credentials');
+    }
+  }
+
+  /** Incremental mirror: copy only files that changed and remove copies of
+   *  keys the live store no longer has. */
+  private mirrorAuthStore(): Promise<void> {
+    this.authMirrorPromise = this.authMirrorPromise
       .then(async () => {
         if (!this.hasSavedSession()) return;
-        await rm(this.authBackupDir, { recursive: true, force: true });
-        await cp(this.authDir, this.authBackupDir, { recursive: true, force: true });
+        await mkdir(this.authBackupDir, { recursive: true });
+        const liveNames = await readdir(this.authDir);
+        const live = new Set(liveNames);
+        for (const name of liveNames) {
+          const source = resolve(this.authDir, name);
+          const target = resolve(this.authBackupDir, name);
+          const sourceInfo = await stat(source).catch(() => null);
+          if (!sourceInfo?.isFile()) continue;
+          const targetInfo = await stat(target).catch(() => null);
+          // copyFile does not preserve mtimes, so a target at least as new as
+          // its source already holds the latest contents.
+          if (targetInfo && targetInfo.size === sourceInfo.size && targetInfo.mtimeMs >= sourceInfo.mtimeMs) continue;
+          await this.copyAuthFile(source, target);
+        }
+        for (const name of await readdir(this.authBackupDir)) {
+          // A temporary file belongs to an in-flight atomic copy; the next
+          // mirror removes it if that copy does not land.
+          if (!live.has(name) && !name.endsWith('.tmp')) await rm(resolve(this.authBackupDir, name), { force: true });
+        }
+        this.logger.info({ files: live.size }, 'WhatsApp auth store mirrored to local backup');
       })
       .catch((error: unknown) => {
         this.logger.error({ err: error }, 'Unable to back up WhatsApp credentials');
       });
-    return this.authSnapshotPromise;
+    return this.authMirrorPromise;
+  }
+
+  /** Write through a temporary file so a crash mid-copy cannot leave a partial
+   *  credentials or key file in the recovery folder. */
+  private async copyAuthFile(source: string, target: string): Promise<void> {
+    const temporary = `${target}.${randomUUID()}.tmp`;
+    try {
+      await copyFile(source, temporary);
+      await rename(temporary, target);
+    } catch (error) {
+      await rm(temporary, { force: true });
+      throw error;
+    }
   }
 
   private async getCompatibleWebVersion(): Promise<[number, number, number]> {

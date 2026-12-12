@@ -1,16 +1,17 @@
 # WhatsApp Group Control
 
-A self-hosted, privacy-conscious administration dashboard for a WhatsApp account that you legitimately control. The system discovers WhatsApp group invite links posted in groups, lets an administrator explicitly confirm joining one selected invite at a time, and forwards a specifically selected existing message to an explicit group allowlist. It does not automatically join groups, message individuals, collect group members, or use evasion features.
+A self-hosted, privacy-conscious administration dashboard for a WhatsApp account that you legitimately control. The system discovers WhatsApp group invite links posted in groups, lets an administrator explicitly confirm joining one selected invite at a time, and forwards a specifically selected existing message to an explicit group allowlist. Linked onboarding accounts also join from that shared pool on a fixed, randomized daily schedule so they can cover the main account's groups. Campaigns whose target groups are shared by several linked accounts are split across those accounts, but only accounts that are already members receive a share. It never messages individuals, collects group members, or uses evasion features.
 
 > Baileys is an unofficial WhatsApp Web library and is not affiliated with, endorsed by, or supported by WhatsApp. Ensure your use complies with WhatsApp's terms and with applicable law.
 
 ## Current status
 
 The dashboard, SQLite/Drizzle data layer, multi-account management, WhatsApp
-QR linking with local session backup/restore, group synchronization, invite-link
-scanning, manual group joining, and the persistent campaign sender are all
-implemented and run locally. Pacing and safety caps are built in and cannot be
-configured away (see "Account safety" below).
+QR linking with local session backup/restore, group synchronization,
+invite-link scanning, manual group joining, multi-account campaign splitting,
+and the persistent campaign sender are all implemented and run locally. Pacing
+and safety caps are built in and cannot be configured away (see "Account
+safety" below).
 
 ## Account safety
 
@@ -20,18 +21,55 @@ following fixed, non-configurable precautions:
 - The connection uses a stock, unbranded browser profile (Safari on macOS), not
   a custom client identity.
 - Presence is never marked online, and full chat history is never synced.
-- Sends are paced with random gaps (60s–4min), random campaign warm-up, a quiet
-  window after every reconnect, and a hard cap of 200 messages per account per
-  day. Reaching the cap pauses the campaign for the rest of the day; it resumes
-  itself once the cap resets at UTC midnight and the 06:00 EAT send window is
-  open again, so no operator action is needed for a new day.
-- Group joins are limited to 2 per 3 hours and 3 per day, and only ever happen
-  when an administrator presses Join on a saved link. The scanner never joins
-  groups automatically.
+- Sends follow a fixed hourly plan (`apps/api/src/safety/send-plan.ts`). Each
+  East Africa hour gets a goal drawn once for that hour, and the goal's sends
+  are spread across the hour's remaining minutes with a fresh jitter per send,
+  so no gap or rate repeats. The fanned-out day is: 16:00–19:00 about 15 an
+  hour, 19:00–midnight 14–22 an hour, midnight–02:00 8–12 an hour, and
+  02:00–16:00 quiet — nothing sends for those 14 hours.
+  Status posts and group messages share one hourly goal per account, so two
+  campaigns cannot each spend a budget of their own. A 40-second floor stops a
+  send that fell behind the plan from catching up in a burst, random campaign
+  warm-up still applies, and every reconnect still gets a quiet settle window.
+  Separate hard caps of 350 status posts and 350 group messages per account per
+  day remain as a backstop. Reaching a cap pauses that campaign for the rest of
+  the day; it resumes itself once the budget resets at UTC midnight and a
+  sending hour is open again, so no operator action is needed for a new day.
+- Group joins only ever happen through the join queue: an administrator presses
+  Join on a saved link, submits a list, or leaves a linked onboarding account
+  running, which joins from the shared pool of admin and discovered invite
+  links on its own. Every account draws a daily join goal of 10–20 groups, a
+  fresh number for each account and each East Africa day, and the queue stops
+  at that number. The queue only holds the joins the current day still needs;
+  target groups (the reference account’s own groups) are chosen first, and
+  unrelated discovered links fill the day when no target link is left. Joins
+  are at most 2 per hour and 30–55 minutes apart, during their own 06:00–23:00
+  EAT window (independent of the send plan); new accounts also take one or two
+  random 60–120 minute quiet blocks inside it. An account still catching up on
+  a backlog pushes to 20–50 a day. The draw is stable, so a restart or a retry
+  never changes the day's number.
+- A campaign is split across linked accounts only when those accounts are
+  already members of the target groups; nothing is joined to prepare a
+  campaign. Each account keeps its own daily status and message caps, and the
+  campaign card in the dashboard shows combined progress.
 - Every group gets a random 18–48h cooldown, and freshly joined groups get a
   120–360 minute grace period before their first campaign message.
-- Failed connection attempts back off on a widening ladder and stop entirely;
-  a refused (403) session never reconnects automatically.
+- Failed connection attempts back off on a widening ladder and then keep
+  retrying at the slowest rung (one attempt every 5–15 minutes), so a transient
+  network drop never leaves the account offline for hours. When the internet
+  returns, “Reconnect now” on the dashboard retries the saved session
+  immediately: the phone is still linked, so no QR scan is needed. A refused
+  (403) or logged-out session is different: it stops automatically, because
+  retrying a rejected session cannot succeed, and needs a fresh link.
+- The dashboard reports how long the account has been offline today. Sending
+  pauses while the account is disconnected, so a campaign that looks slow is
+  usually waiting for the connection, not for its own pacing.
+
+A new account can only join a group when a saved invite link for it exists.
+Discovered links are kept, so an operator can join from the Links page at any
+time. WhatsApp only lets group admins retrieve an invite link, so for groups
+where no account has that permission, paste a fresh link under Links → Add
+invite links; it is then available to join from that page.
 
 These measures reduce, but cannot eliminate, restriction risk. A new or
 previously restricted number should be used normally on the phone for a while

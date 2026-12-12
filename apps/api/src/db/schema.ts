@@ -30,6 +30,12 @@ export const whatsappAccounts = sqliteTable('whatsapp_accounts', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
   phone: text('phone'),
+  onboardingState: text('onboarding_state', { enum: ['FRESH', 'RAMP', 'CATCH_UP', 'STEADY'] }).notNull().default('STEADY'),
+  onboardingStartedAt: text('onboarding_started_at'),
+  onboardingStageChangedAt: text('onboarding_stage_changed_at'),
+  onboardingPausedReason: text('onboarding_paused_reason'),
+  referenceAccountId: text('reference_account_id'),
+  campaignEnabled: integer('campaign_enabled', { mode: 'boolean' }).notNull().default(true),
   ...timestamps,
 }, (table) => [uniqueIndex('whatsapp_accounts_name').on(table.name)]);
 
@@ -42,7 +48,10 @@ export const groups = sqliteTable('groups', {
   isTarget: integer('is_target', { mode: 'boolean' }).notNull().default(false),
   isScannerEnabled: integer('is_scanner_enabled', { mode: 'boolean' }).notNull().default(true),
   isExcluded: integer('is_excluded', { mode: 'boolean' }).notNull().default(false),
+  isAdmin: integer('is_admin', { mode: 'boolean' }).notNull().default(false),
   lastCampaignSentAt: text('last_campaign_sent_at'),
+  lastStatusSentAt: text('last_status_sent_at'),
+  communityParentJid: text('community_parent_jid'),
   lastSyncedAt: text('last_synced_at'),
   joinedAt: text('joined_at'),
   ...timestamps,
@@ -95,6 +104,12 @@ export const campaigns = sqliteTable('campaigns', {
   autoAddJoinedGroups: integer('auto_add_joined_groups', { mode: 'boolean' }).notNull().default(false),
   shuffleOrder: integer('shuffle_order', { mode: 'boolean' }).notNull().default(true),
   pauseReason: text('pause_reason'),
+  // Campaigns split across accounts share one distribution id; the source
+  // messages stay owned by the account that captured them.
+  distributionId: text('distribution_id'),
+  sourceAccountId: text('source_account_id'),
+  deliveryMode: text('delivery_mode', { enum: ['MESSAGE', 'GROUP_STATUS'] }).notNull().default('MESSAGE'),
+  targetAllGroups: integer('target_all_groups', { mode: 'boolean' }).notNull().default(false),
   // When set, the campaign was auto-paused on the daily send budget and resumes
   // itself at this time (the next UTC midnight, when the budget refills).
   autoResumeAt: text('auto_resume_at'),
@@ -109,7 +124,7 @@ export const campaignTargets = sqliteTable('campaign_targets', {
   groupJid: text('group_jid').notNull(),
   groupName: text('group_name').notNull(),
   position: integer('position').notNull(),
-  status: text('status', { enum: ['QUEUED', 'WAITING', 'SENDING', 'SENT', 'FAILED', 'CANCELLED'] }).notNull().default('QUEUED'),
+  status: text('status', { enum: ['QUEUED', 'WAITING', 'SENDING', 'SENT', 'FAILED', 'CANCELLED', 'UNCOVERED'] }).notNull().default('QUEUED'),
   scheduledAt: text('scheduled_at'),
   sentAt: text('sent_at'),
   errorMessage: text('error_message'),
@@ -143,3 +158,54 @@ export const actionLog = sqliteTable('action_log', {
   action: text('action').notNull(),
   createdAt: text('created_at').notNull(),
 }, (table) => [index('action_log_account_action_created').on(table.accountId, table.action, table.createdAt)]);
+
+export const joinQueue = sqliteTable('join_queue', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id').notNull().references(() => whatsappAccounts.id, { onDelete: 'cascade' }),
+  inviteUrl: text('invite_url').notNull(),
+  inviteCode: text('invite_code').notNull(),
+  status: text('status', { enum: ['QUEUED', 'JOINED', 'FAILED', 'CANCELLED'] }).notNull().default('QUEUED'),
+  source: text('source', { enum: ['MANUAL', 'ONBOARDING'] }).notNull().default('MANUAL'),
+  groupJid: text('group_jid'),
+  errorMessage: text('error_message'),
+  position: integer('position').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+  joinedAt: text('joined_at'),
+  failedAt: text('failed_at'),
+}, (table) => [uniqueIndex('join_queue_account_url').on(table.accountId, table.inviteUrl)]);
+
+export const onboardingDaily = sqliteTable('onboarding_daily', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id').notNull().references(() => whatsappAccounts.id, { onDelete: 'cascade' }),
+  day: text('day').notNull(),
+  dailyTarget: integer('daily_target').notNull(),
+  quietBlocks: text('quiet_blocks').notNull(),
+  joinedCount: integer('joined_count').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+}, (table) => [uniqueIndex('onboarding_daily_account_day').on(table.accountId, table.day)]);
+
+export const groupInviteLinks = sqliteTable('group_invite_links', {
+  groupJid: text('group_jid').primaryKey(),
+  inviteUrl: text('invite_url').notNull(),
+  fetchedAt: text('fetched_at').notNull(),
+  fetchedByAccountId: text('fetched_by_account_id').notNull(),
+});
+
+/**
+ * The group an invite code points at, resolved through WhatsApp's invite-info
+ * query. Onboarding uses it to tell a link for a target group from an
+ * unrelated discovered link without accepting the invite first.
+ */
+export const inviteTargets = sqliteTable('invite_targets', {
+  inviteCode: text('invite_code').primaryKey(),
+  groupJid: text('group_jid').notNull().default(''),
+  groupName: text('group_name'),
+  resolvedAt: text('resolved_at').notNull(),
+});
+
+export const groupActivity = sqliteTable('group_activity', {
+  groupJid: text('group_jid').primaryKey(),
+  lastCampaignSentAt: text('last_campaign_sent_at'),
+  lastStatusSentAt: text('last_status_sent_at'),
+  updatedAt: text('updated_at').notNull(),
+});

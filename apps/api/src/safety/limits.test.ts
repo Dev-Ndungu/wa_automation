@@ -13,21 +13,26 @@ const {
   CAMPAIGN_WARMUP,
   CIRCUIT_BREAKER_CONSECUTIVE_FAILURES,
   dailyJoinDenied,
+  dailySendLimit,
   drawCampaignWarmupSeconds,
   drawGroupCooldownMs,
   drawGroupGraceMs,
   drawReconnectBackoffSeconds,
   drawReconnectSettleSeconds,
-  drawSendGapSeconds,
+  drawFailureGapSeconds,
+  drawStatusGroupCooldownMs,
   GROUP_COOLDOWN,
   JOIN_BURST,
   JOIN_DAILY_LIMIT,
   JOIN_PACING,
+  MESSAGE_SEND_DAILY_LIMIT,
   NEW_GROUP_GRACE,
   RECONNECT_BACKOFF_TIERS,
   RECONNECT_SETTLE,
   requiredJoinDelaySeconds,
-  SEND_GAP,
+  FAILURE_GAP,
+  SEND_FLOOR_SECONDS,
+  STATUS_SEND_DAILY_LIMIT,
 } = await import('./limits.js');
 
 import assert from 'node:assert/strict';
@@ -83,18 +88,32 @@ test('dailyJoinDenied flips exactly at the frozen daily limit', () => {
   assert.equal(dailyJoinDenied(JOIN_DAILY_LIMIT + 1), true);
 });
 
-test('drawSendGapSeconds draws whole seconds across the frozen send-gap range', () => {
-  assert.equal(drawSendGapSeconds(() => 0), SEND_GAP.minSeconds);
-  // rng just below 1 must still land inside the inclusive range, not 181.
-  assert.equal(drawSendGapSeconds(() => 0.99999), SEND_GAP.maxSeconds);
-  assert.equal(drawSendGapSeconds(() => 1), SEND_GAP.maxSeconds);
+test('dailySendLimit returns a separate frozen budget for statuses and messages', () => {
+  assert.equal(STATUS_SEND_DAILY_LIMIT, 350);
+  assert.equal(MESSAGE_SEND_DAILY_LIMIT, 350);
+  assert.equal(dailySendLimit('STATUS'), STATUS_SEND_DAILY_LIMIT);
+  assert.equal(dailySendLimit('MESSAGE'), MESSAGE_SEND_DAILY_LIMIT);
+});
+
+test('drawFailureGapSeconds draws whole seconds across the frozen failure-gap range', () => {
+  assert.equal(drawFailureGapSeconds(() => 0), FAILURE_GAP.minSeconds);
+  // rng just below 1 must still land inside the inclusive range, not 241.
+  assert.equal(drawFailureGapSeconds(() => 0.99999), FAILURE_GAP.maxSeconds);
+  assert.equal(drawFailureGapSeconds(() => 1), FAILURE_GAP.maxSeconds);
   // Whole seconds only: two mid-range draws never produce a fractional gap.
   for (const value of [0.25, 0.5, 0.75]) {
-    assert.equal(Number.isInteger(drawSendGapSeconds(() => value)), true);
+    assert.equal(Number.isInteger(drawFailureGapSeconds(() => value)), true);
   }
   // Mid-range draws stay strictly between the bounds.
-  const sampled = drawSendGapSeconds(() => 0.5);
-  assert.ok(sampled > SEND_GAP.minSeconds && sampled < SEND_GAP.maxSeconds, `middle draw ${sampled} must be strictly inside the range`);
+  const sampled = drawFailureGapSeconds(() => 0.5);
+  assert.ok(sampled > FAILURE_GAP.minSeconds && sampled < FAILURE_GAP.maxSeconds, `middle draw ${sampled} must be strictly inside the range`);
+});
+
+test('the send floor stays below the spacing of the fastest hourly goal', () => {
+  // A 40/hour hour spaces its sends ~90s apart; a higher floor would cap the
+  // goal and slow every fast hour down.
+  const fastestSpacingSeconds = 3_600 / 40;
+  assert.ok(SEND_FLOOR_SECONDS > 0 && SEND_FLOOR_SECONDS < fastestSpacingSeconds, `floor ${SEND_FLOOR_SECONDS}s must sit below ${fastestSpacingSeconds}s`);
 });
 
 test('drawCampaignWarmupSeconds draws whole seconds across the frozen 30-120s range', () => {
@@ -140,10 +159,14 @@ test('drawReconnectBackoffSeconds escalates monotonically with the streak', () =
   }
 });
 
-test('drawReconnectBackoffSeconds returns null once every rung is spent', () => {
-  const spent = RECONNECT_BACKOFF_TIERS.length + 1;
-  assert.equal(drawReconnectBackoffSeconds(spent, () => 0), null, `streak ${spent} must exhaust the ladder`);
-  assert.equal(drawReconnectBackoffSeconds(99, () => 1), null, 'any streak beyond the ladder must also exhaust');
+test('drawReconnectBackoffSeconds holds at the slowest rung once every rung is spent', () => {
+  // A transient drop must never end automatic reconnection: past the ladder the
+  // wait stays at the slowest tier, one attempt per 5–15 minutes.
+  const hold = RECONNECT_BACKOFF_TIERS[RECONNECT_BACKOFF_TIERS.length - 1];
+  for (const streak of [RECONNECT_BACKOFF_TIERS.length + 1, 12, 99]) {
+    assert.equal(drawReconnectBackoffSeconds(streak, () => 0), hold.minSeconds, `streak ${streak} must hold at the slowest floor`);
+    assert.equal(drawReconnectBackoffSeconds(streak, () => 1), hold.maxSeconds, `streak ${streak} must hold at the slowest ceiling`);
+  }
 });
 
 test('drawReconnectSettleSeconds draws whole seconds across the frozen 120-300s range', () => {
@@ -157,4 +180,10 @@ test('drawReconnectSettleSeconds draws whole seconds across the frozen 120-300s 
 test('circuit breaker threshold is a positive frozen constant', () => {
   assert.equal(CIRCUIT_BREAKER_CONSECUTIVE_FAILURES, 5);
   assert.ok(Number.isInteger(CIRCUIT_BREAKER_CONSECUTIVE_FAILURES) && CIRCUIT_BREAKER_CONSECUTIVE_FAILURES > 0);
+});
+
+test('drawStatusGroupCooldownMs draws from the 48-96 hour range', () => {
+  assert.equal(drawStatusGroupCooldownMs(() => 0), 48 * 3_600_000);
+  assert.equal(drawStatusGroupCooldownMs(() => 0.5), 72 * 3_600_000);
+  assert.equal(drawStatusGroupCooldownMs(() => 1), 96 * 3_600_000);
 });
