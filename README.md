@@ -24,9 +24,9 @@ following fixed, non-configurable precautions:
 - Sends follow a fixed hourly plan (`apps/api/src/safety/send-plan.ts`). Each
   East Africa hour gets a goal drawn once for that hour, and the goal's sends
   are spread across the hour's remaining minutes with a fresh jitter per send,
-  so no gap or rate repeats. The fanned-out day is: 16:00–18:30 about 15 an
-  hour, 18:30–midnight 20–30 an hour (occasionally 35–40), midnight–02:00
-  8–12 an hour, and 02:00–16:00 quiet — nothing sends for those 14 hours.
+  so no gap or rate repeats. The fanned-out day is: 16:00–19:00 about 15 an
+  hour, 19:00–midnight 14–22 an hour, midnight–02:00 8–12 an hour, and
+  02:00–16:00 quiet — nothing sends for those 14 hours.
   Status posts and group messages share one hourly goal per account, so two
   campaigns cannot each spend a budget of their own. A 40-second floor stops a
   send that fell behind the plan from catching up in a burst, random campaign

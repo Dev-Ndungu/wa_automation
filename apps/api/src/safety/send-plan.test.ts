@@ -4,7 +4,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  BURST_HOUR,
   bandAtMinute,
   eastAfricaHourStart,
   eastAfricaHourStartIso,
@@ -30,15 +29,15 @@ function targetsAcrossHours(accountId: string, hour: number, days = 120): number
   return values;
 }
 
-test('the day is split into a slow wind-down, a steady evening and a fast night', () => {
+test('the day is split into a slow wind-down, a steady evening and a slower night', () => {
   assert.equal(bandAtMinute(0)?.perHour, 10, '00:00 is the wind-down');
   assert.equal(bandAtMinute(119)?.perHour, 10, '01:59 is still the wind-down');
   assert.equal(bandAtMinute(120), null, '02:00 starts the quiet hours');
   assert.equal(bandAtMinute(15 * 60 + 59), null, '15:59 is still quiet');
   assert.equal(bandAtMinute(16 * 60)?.perHour, 15, '16:00 opens the steady band');
-  assert.equal(bandAtMinute(18 * 60 + 29)?.perHour, 15, '18:29 is still steady');
-  assert.equal(bandAtMinute(18 * 60 + 30)?.perHour, 25, '18:30 opens the fast band');
-  assert.equal(bandAtMinute(1439)?.perHour, 25, '23:59 is still fast');
+  assert.equal(bandAtMinute(18 * 60 + 59)?.perHour, 15, '18:59 is still steady');
+  assert.equal(bandAtMinute(19 * 60)?.perHour, 18, '19:00 opens the evening band');
+  assert.equal(bandAtMinute(1439)?.perHour, 18, '23:59 is still the evening band');
   assert.equal(bandAtMinute(1440)?.perHour, 10, 'minutes wrap at midnight');
 });
 
@@ -48,39 +47,28 @@ test('quiet hours have no goal, so nothing may send in them', () => {
   }
 });
 
-test('the fast evening hours land between 20 and 30 sends, with occasional 35-40 bursts', () => {
+test('the 19:00 to midnight run stays between 14 and 22 sends, with no spike hours', () => {
   const values = targetsAcrossHours('main', 20);
-  const normal = values.filter((value) => value < 35);
-  const bursts = values.filter((value) => value >= 35);
-  assert.ok(normal.length > 0, 'most hours are normal');
-  assert.ok(normal.every((value) => value >= 20 && value <= 30), `normal hours must stay in 20-30, got ${JSON.stringify([...new Set(normal)].sort((a, b) => a - b))}`);
-  assert.ok(bursts.length > 0, 'burst hours must occur');
-  assert.ok(bursts.every((value) => value <= 40), `burst hours must stay at or below 40, got ${JSON.stringify(bursts)}`);
+  assert.ok(values.every((value) => value >= 14 && value <= 22), `evening hours must stay in 14-22, got ${JSON.stringify([...new Set(values)].sort((a, b) => a - b))}`);
   // Roughly the configured rate, and no two consecutive hours with an identical goal.
   const rate = values.reduce((total, value) => total + value, 0) / values.length;
-  assert.ok(rate > 20 && rate < 32, `average ${rate} must sit in the fast band`);
+  assert.ok(rate > 15 && rate < 21, `average ${rate} must sit in the evening band`);
   let repeats = 0;
   for (let index = 1; index < values.length; index += 1) if (values[index] === values[index - 1]) repeats += 1;
   assert.ok(repeats < values.length * 0.2, `${repeats} of ${values.length} consecutive hours repeated the previous goal`);
 });
 
-test('both jitter and burst draws stay inside their frozen ranges', () => {
+test('the jitter draw stays inside its frozen range', () => {
   assert.ok(HOUR_JITTER.min < 1 && HOUR_JITTER.max > 1, 'jitter must swing both ways');
-  assert.ok(BURST_HOUR.min > HOUR_JITTER.max && BURST_HOUR.max > BURST_HOUR.min, 'a burst must exceed any normal hour');
-  assert.ok(BURST_HOUR.chance > 0 && BURST_HOUR.chance < 0.5, 'bursts must stay occasional');
 });
 
 test('the steady band aims at 15 an hour and the wind-down at 10', () => {
-  const steady = targetsAcrossHours('main', 17);
-  assert.ok(steady.every((value) => value >= 12 && value <= 18), `steady hours must stay near 15, got ${JSON.stringify([...new Set(steady)].sort((a, b) => a - b))}`);
+  for (const hour of [17, 18]) {
+    const steady = targetsAcrossHours('main', hour);
+    assert.ok(steady.every((value) => value >= 12 && value <= 18), `steady hours must stay near 15, got ${JSON.stringify([...new Set(steady)].sort((a, b) => a - b))}`);
+  }
   const windDown = targetsAcrossHours('main', 1);
   assert.ok(windDown.every((value) => value >= 8 && value <= 12), `wind-down hours must stay near 10, got ${JSON.stringify([...new Set(windDown)].sort((a, b) => a - b))}`);
-});
-
-test('an hour split across two bands plans the proportional mix', () => {
-  // 18:00-18:59 is 30 minutes of the 15/hour band and 30 of the 25/hour band.
-  const values = targetsAcrossHours('main', 18);
-  assert.ok(values.every((value) => value >= 16 && value <= 24), `the ramp hour must land near 20, got ${JSON.stringify([...new Set(values)].sort((a, b) => a - b))}`);
 });
 
 test('the goal is stable within an hour and across restarts, and differs per account', () => {
@@ -107,7 +95,7 @@ test('millisecondsUntilSendHourOpens reports the quiet hours and is 0 inside a s
   assert.equal(millisecondsUntilSendHourOpens(eat(15, 30)), 30 * 60_000, 'quiet until 16:00');
   // 03:00 waits out the long quiet stretch, across midnight.
   assert.equal(millisecondsUntilSendHourOpens(eat(3)), 13 * 3_600_000, 'quiet until 16:00 the same day');
-  assert.equal(millisecondsUntilSendHourOpens(eat(23, 30)), 0, 'the fast band runs into the wind-down after midnight');
+  assert.equal(millisecondsUntilSendHourOpens(eat(23, 30)), 0, 'the evening band runs into the wind-down after midnight');
 });
 
 test('every band is ordered, inside the day, and leaves 14 quiet hours', () => {

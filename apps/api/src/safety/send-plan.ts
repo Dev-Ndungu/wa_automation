@@ -5,7 +5,7 @@
  * A fixed gap between sends is a rhythm, and a rhythm is what looks automated.
  * Instead every hour has a goal drawn once for that hour, and the campaign
  * queue spreads the goal's sends across the remaining minutes of the hour. So
- * one hour can deliver 40 groups and the next only 20, and no rate holds for
+ * one hour can deliver 22 groups and the next only 14, and no rate holds for
  * long. Quiet hours are part of the plan: nothing sends between 02:00 and
  * 16:00 East Africa Time, which is both when real traffic is lowest and what a
  * person's night looks like.
@@ -34,18 +34,15 @@ export const SEND_TIMEZONE = 'Africa/Nairobi';
  */
 export const SEND_BANDS: readonly SendBand[] = [
   { startMinute: 0, endMinute: 2 * 60, perHour: 10 }, // 00:00-02:00 wind-down
-  { startMinute: 16 * 60, endMinute: 18 * 60 + 30, perHour: 15 }, // 16:00-18:30 steady
-  { startMinute: 18 * 60 + 30, endMinute: 24 * 60, perHour: 25 }, // 18:30-24:00 fast
+  { startMinute: 16 * 60, endMinute: 19 * 60, perHour: 15 }, // 16:00-19:00 steady
+  // The evening run stays deliberately slower than the old 25/hour plan: the
+  // spike hours are the ones most likely to read as automated, so no hour
+  // climbs above the jittered 18/hour goal.
+  { startMinute: 19 * 60, endMinute: 24 * 60, perHour: 18 }, // 19:00-24:00 evening
 ];
 
 /** Per-hour multiplier on the band's rate, so no two hours share a goal. */
 export const HOUR_JITTER = { min: 0.8, max: 1.2 };
-
-/** Roughly one hour in this many breaks away from the band and burst-sends instead. */
-export const BURST_HOUR = { chance: 0.15, min: 1.4, max: 1.6 };
-
-/** Only a band this fast or faster may burst: a slow hour must stay slow. */
-const BURST_MIN_RATE = 20;
 
 const CLOCK = new Intl.DateTimeFormat('en-GB', {
   timeZone: SEND_TIMEZONE,
@@ -91,31 +88,22 @@ export function millisecondsUntilNextHour(at: Date = new Date()): number {
 
 /**
  * Sends the account may deliver in the hour containing `at`, or 0 during a
- * quiet hour. The band's rate is scaled by a per-hour multiplier: 18:30-24:00
- * aims at 25/hour and lands between 20 and 30, with an occasional hour of
- * 35-40 when the burst draws. Accounts draw independently, so linked accounts
- * never burst in lockstep.
+ * quiet hour. The band's rate is scaled by a per-hour multiplier: 19:00-24:00
+ * aims at 18/hour and lands between 14 and 22. Accounts draw independently, so
+ * linked accounts never send at the same rate.
  */
 export function hourlySendTarget(accountId: string, at: Date = new Date()): number {
   const start = eastAfricaHourStart(at);
   const startMinute = eastAfricaMinuteOfDay(start);
   let planned = 0;
-  let uniformRate = 0;
   for (let offset = 0; offset < 60; offset += 1) {
     const band = bandAtMinute(startMinute + offset);
     if (!band) continue;
-    if (offset === 0) uniformRate = band.perHour;
-    else if (band.perHour !== uniformRate) uniformRate = 0;
     planned += band.perHour / 60;
   }
   if (planned <= 0) return 0;
   const draw = stableUnitDraw(`${accountId}|${start.getTime()}|jitter`);
-  // A burst belongs to a whole fast hour; an hour that straddles two bands is a
-  // ramp between them and keeps its normal goal.
-  const burst = uniformRate >= BURST_MIN_RATE && stableUnitDraw(`${accountId}|${start.getTime()}|burst`) < BURST_HOUR.chance;
-  const factor = burst
-    ? BURST_HOUR.min + (BURST_HOUR.max - BURST_HOUR.min) * draw
-    : HOUR_JITTER.min + (HOUR_JITTER.max - HOUR_JITTER.min) * draw;
+  const factor = HOUR_JITTER.min + (HOUR_JITTER.max - HOUR_JITTER.min) * draw;
   return Math.max(1, Math.round(planned * factor));
 }
 
